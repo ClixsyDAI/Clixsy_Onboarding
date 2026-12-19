@@ -24,7 +24,8 @@ export class BuiltWithProvider implements SiteIntelligenceProvider {
     const domain = new URL(websiteUrl).hostname;
 
     const res = await fetch(
-      `https://api.builtwith.com/free1/api.json?KEY=${encodeURIComponent(key)}&LOOKUP=${encodeURIComponent(domain)}`
+      `https://api.builtwith.com/free1/api.json?KEY=${encodeURIComponent(key)}&LOOKUP=${encodeURIComponent(domain)}`,
+      { signal: AbortSignal.timeout(20_000) },
     );
 
     if (!res.ok) {

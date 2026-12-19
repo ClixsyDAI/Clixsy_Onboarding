@@ -58,7 +58,7 @@ import {
   UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
-import { isLikelyUrl } from '@/lib/onboarding/url-shape';
+import { normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
 
 // Same Vercel platform max as the admin route — see the comment in
 // src/app/api/admin/site-intelligence/analyze/route.ts for the
@@ -252,12 +252,14 @@ export async function POST(request: NextRequest) {
     }
     // URL-shape guard: reject junk before spending a scan. A real
     // website always has a dotted host; "N/A"/"tbd"/bare words don't.
-    if (!isLikelyUrl(websiteUrl)) {
+    const scan = normaliseScanUrl(websiteUrl);
+    if (!scan.ok) {
       return NextResponse.json(
-        { error: 'Please enter a valid website URL (e.g. example.com).' },
+        { error: 'Please enter a valid website address (for example example.com), or continue manually.' },
         { status: 400 }
       );
     }
+    const scanUrl = scan.url;
 
     // Auth: session lookup + PIN guard. Sprint 2 / #4: a valid AM-bypass
     // signature skips the PIN gate — running the scan to pre-fill the
@@ -336,7 +338,7 @@ export async function POST(request: NextRequest) {
     }
     const isAmBypass = access.isAmBypass;
 
-    const normalizedUrl = normalizeUrl(websiteUrl);
+    const normalizedUrl = normalizeUrl(scanUrl);
 
     // Idempotency / dedup: if the session already has a scan for the
     // same URL that's reusable — completed (return it) OR still in-flight
@@ -347,7 +349,7 @@ export async function POST(request: NextRequest) {
     const priorLinkedId = session.site_intelligence_id ?? null;
     try {
       reuse = await withDeadline('reusable_scan_lookup', UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED, (signal) =>
-        findReusableScan(priorLinkedId, websiteUrl, { signal }),
+        findReusableScan(priorLinkedId, scanUrl, { signal }),
       );
     } catch (err) {
       // AUD-5(b) — A DISPOSITION VIOLATION, FIXED BY SCOPING RATHER THAN BY
@@ -596,7 +598,7 @@ export async function POST(request: NextRequest) {
     const recordId = await withDeadline(
       'record_create',
       UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
-      () => createSiteIntelligenceRecord(websiteUrl),
+      () => createSiteIntelligenceRecord(scanUrl),
     );
 
     // Make the in-flight scan discoverable so a reload (or an AM clicking

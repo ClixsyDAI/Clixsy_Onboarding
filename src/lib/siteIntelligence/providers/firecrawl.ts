@@ -13,6 +13,7 @@ import {
   stripHtmlTags,
 } from '../extraction-sanitisers';
 import { parse as parseHtml } from 'node-html-parser';
+import { ScanError, classifyFetchFailure, classifyFirecrawlHttp } from '../scan-errors';
 
 /**
  * Pull the first sensible `<h1>` text out of an HTML document.
@@ -39,7 +40,7 @@ function extractFirstUsableH1(html: string): string | null {
   }
 }
 
-const FIRECRAWL_BASE = 'https://api.firecrawl.dev/v1';
+const FIRECRAWL_BASE = 'https://api.firecrawl.dev/v2';
 
 const PRIORITY_PATTERNS = [
   '', 'about', 'about-us', 'about-our-firm',
@@ -77,18 +78,91 @@ function extractDomain(url: string): string {
   try { return new URL(url).hostname; } catch { return url.replace(/^https?:\/\//, '').split('/')[0]; }
 }
 
-async function firecrawlFetch(endpoint: string, body: Record<string, unknown>): Promise<unknown> {
-  const key = getFirecrawlKey();
-  const res = await fetch(`${FIRECRAWL_BASE}${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Firecrawl ${endpoint} failed (${res.status}): ${text}`);
+/**
+ * Time limits, chosen so a whole scan ends well inside the wizard's 90 s
+ * window (Wizard.tsx ANALYZE_TIMEOUT_MS). The map and the homepage scrape run
+ * side by side, so the worst case is DNS check (3 s) + the 50 s homepage
+ * abort + one 15 s round of priority pages = about 68 s. TOTAL_MS caps the
+ * provider as a whole whatever the individual limits add up to.
+ *   - map: only picks fallback pages; 8 s on Firecrawl's side, 10 s abort.
+ *   - homepage scrape: markdown + HTML + screenshot + the JSON extraction, the
+ *     one call that does an LLM pass. 45 s on Firecrawl's side (it returns what
+ *     it captured if only the JSON step runs long), 50 s abort.
+ *   - priority pages: plain markdown, 12 s on Firecrawl's side, 15 s abort.
+ */
+export const FIRECRAWL_LIMITS = {
+  mapMs: 10_000,
+  homepageMs: 50_000,
+  pageMs: 15_000,
+  totalMs: 70_000,
+} as const;
+
+export function buildMapBody(url: string): Record<string, unknown> {
+  return { url, limit: 50, timeout: 8_000 };
+}
+
+export function buildHomepageScrapeBody(
+  url: string,
+  jsonFormat: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    url,
+    // `links` is a format in v2 (v1 returned it unasked). `onlyMainContent:
+    // false` keeps <head> and inline <style> for the branding extractor and
+    // the footer/header for contact details the JSON pass reads.
+    formats: ['markdown', 'rawHtml', 'links', 'screenshot', jsonFormat],
+    onlyMainContent: false,
+    timeout: 45_000,
+    timeoutBehavior: 'return-partial',
+  };
+}
+
+export function buildPageScrapeBody(url: string): Record<string, unknown> {
+  return { url, formats: ['markdown'], onlyMainContent: true, timeout: 12_000 };
+}
+
+/** v2 map `links` are objects ({ url, title, description }); v1 returned strings. */
+export function parseMapLinks(links: unknown): string[] {
+  if (!Array.isArray(links)) return [];
+  const out: string[] = [];
+  for (const l of links) {
+    if (typeof l === 'string') out.push(l);
+    else if (l && typeof (l as { url?: unknown }).url === 'string') out.push((l as { url: string }).url);
   }
-  return res.json();
+  return out;
+}
+
+async function firecrawlFetch(
+  endpoint: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+  host?: string,
+): Promise<unknown> {
+  const key = getFirecrawlKey();
+  const label = `POST /v2${endpoint}`;
+  let res: Response;
+  try {
+    res = await fetch(`${FIRECRAWL_BASE}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw classifyFetchFailure(label, err, host);
+  }
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    throw classifyFetchFailure(label, err, host);
+  }
+  if (!res.ok) throw classifyFirecrawlHttp(label, res.status, text, host);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ScanError('scanner_unavailable', `Firecrawl ${label} -> HTTP ${res.status} but the body was not JSON`, host);
+  }
 }
 
 function prioritizeUrls(urls: string[], baseUrl: string): string[] {
@@ -274,42 +348,54 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     let address: string | undefined;
     let cmsDetected: string | undefined;
 
-    // Step 1: Map the site to discover URLs
+    const host = extractDomain(websiteUrl);
+    const startedAt = Date.now();
+    const remainingMs = () => Math.max(1_000, FIRECRAWL_LIMITS.totalMs - (Date.now() - startedAt));
+
+    // Step 1: Map the site to discover fallback pages. Runs alongside the
+    // homepage scrape (it only matters for step 4); a failure here is not
+    // fatal, the homepage scrape reports the real cause if the scanner is down.
     let urlsToScrape: string[] = [websiteUrl];
-    try {
-      const mapResult = await firecrawlFetch('/map', {
-        url: websiteUrl,
-        limit: 50,
-      }) as { success: boolean; links?: string[] };
+    const mapDone = firecrawlFetch('/map', buildMapBody(websiteUrl), FIRECRAWL_LIMITS.mapMs, host)
+      .then((raw) => {
+        const links = parseMapLinks((raw as { links?: unknown }).links);
+        if (links.length) {
+          urlsToScrape = prioritizeUrls(links, websiteUrl);
+          console.log(`[Firecrawl] /map found ${links.length} URLs, selected ${urlsToScrape.length}`);
+        }
+      })
+      .catch((err) => {
+        console.warn('[Firecrawl] /map failed:', err instanceof ScanError ? err.staffDetail : err);
+      });
 
-      if (mapResult.success && mapResult.links?.length) {
-        urlsToScrape = prioritizeUrls(mapResult.links, websiteUrl);
-        console.log(`[Firecrawl] /map found ${mapResult.links.length} URLs, selected ${urlsToScrape.length}`);
-      }
-    } catch (err) {
-      console.warn('[Firecrawl] /map failed:', err);
-    }
-
-    // Step 2: Scrape homepage for markdown + screenshot + metadata
+    // Step 2: Scrape homepage for markdown + screenshot + metadata + JSON extraction
     let homepageMarkdown = '';
     let homepageHtml = '';
     let pageTitle = '';
+    let homepageJson: Record<string, unknown> | undefined;
     try {
-      // Single combined call — `rawHtml` plus the existing markdown/screenshot.
-      // `onlyMainContent: false` is required so we keep <head> (theme-color
-      // meta, Google/Bunny Fonts <link>s) and inline <style> blocks intact
-      // for the deterministic branding extractor. Markdown is unaffected in
-      // practice for our downstream uses.
-      const scrapeResult = await firecrawlFetch('/scrape', {
-        url: websiteUrl,
-        formats: ['markdown', 'rawHtml', 'screenshot'],
-        onlyMainContent: false,
-      }) as { success: boolean; data?: Record<string, unknown> };
+      // One combined call: markdown, rawHtml, links, screenshot and the JSON
+      // extraction. `onlyMainContent: false` is required so we keep <head>
+      // (theme-color meta, Google/Bunny Fonts <link>s) and inline <style>
+      // blocks intact for the deterministic branding extractor.
+      const scrapeResult = await firecrawlFetch(
+        '/scrape',
+        buildHomepageScrapeBody(websiteUrl, jsonFormat()),
+        Math.min(FIRECRAWL_LIMITS.homepageMs, remainingMs()),
+        host,
+      ) as { success?: boolean; data?: Record<string, unknown> };
 
       console.log(`[Firecrawl] /scrape homepage success=${scrapeResult.success}`);
 
-      if (scrapeResult.success && scrapeResult.data) {
+      if (scrapeResult.success === false) {
+        throw new ScanError('scanner_unavailable', 'Firecrawl POST /v2/scrape -> HTTP 200 with success=false', host);
+      }
+
+      if (scrapeResult.data) {
         const d = scrapeResult.data;
+        if (d.json && typeof d.json === 'object' && !Array.isArray(d.json)) {
+          homepageJson = d.json as Record<string, unknown>;
+        }
 
         if (d.screenshot && typeof d.screenshot === 'string') screenshotUrl = d.screenshot;
         if (d.markdown && typeof d.markdown === 'string') homepageMarkdown = d.markdown;
@@ -322,6 +408,10 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
 
         const metadata = d.metadata as Record<string, unknown> | undefined;
         if (metadata) {
+          // v2 metadata fields can be a string or an array of strings.
+          if (Array.isArray(metadata.title) && typeof metadata.title[0] === 'string') {
+            metadata.title = metadata.title[0];
+          }
           if (metadata.title && typeof metadata.title === 'string') {
             pageTitle = metadata.title;
             // Stage 10 / Fix 1: keep the naive first-segment-of-title as
@@ -379,14 +469,21 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
         }
       }
     } catch (err) {
-      console.warn('[Firecrawl] /scrape homepage failed:', err);
+      // The homepage is the one call the scan cannot do without. Say why it
+      // failed (scanner down, account, site unreachable, timeout) instead of
+      // returning an empty result for the caller to misread as "no content".
+      const scanErr = classifyFetchFailure('POST /v2/scrape', err, host);
+      console.error(
+        `[Firecrawl] /scrape homepage failed (${scanErr.cls}): ${scanErr.staffDetail}`,
+      );
+      throw scanErr;
     }
 
-    // Step 3: Try /extract with domain wildcard
-    try {
-      const domain = extractDomain(websiteUrl);
-      const extractResult = await firecrawlFetch('/extract', {
-        urls: [`https://${domain}/*`],
+    // Step 3: structured extraction. v2 has no wildcard /extract; the same
+    // prompt and schema ride on the homepage scrape above as a `json` format.
+    function jsonFormat(): Record<string, unknown> {
+      return {
+        type: 'json',
         // Stage 10 / Fix 1: brand_name guidance. Previous prompt
         // (`Extract … the business name, …`) consistently returned the
         // meta-title sentence ("BelRed Heating, Cooling, Plumbing &
@@ -524,12 +621,14 @@ cms_platform per the schema.`,
           },
           required: ['business_name'],
         },
-      }) as { success: boolean; data?: Record<string, unknown> };
+      };
+    }
 
-      console.log(`[Firecrawl] /extract success=${extractResult.success}, keys=${extractResult.data ? Object.keys(extractResult.data).join(',') : 'none'}`);
+    try {
+      console.log(`[Firecrawl] json extraction keys=${homepageJson ? Object.keys(homepageJson).join(',') : 'none'}`);
 
-      if (extractResult.success && extractResult.data) {
-        const d = extractResult.data;
+      if (homepageJson) {
+        const d = homepageJson;
         if (d.business_name && typeof d.business_name === 'string') brandName = d.business_name;
         if (d.business_summary && typeof d.business_summary === 'string') {
           // LLM occasionally echoes markdown image/link syntax back into
@@ -585,35 +684,40 @@ cms_platform per the schema.`,
         if (Array.isArray(d.brand_colors)) for (const c of d.brand_colors) { if (typeof c === 'string') colors.push(c); }
         if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string') fonts.push(f); }
 
-        evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /extract` });
+        evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /scrape json format` });
       }
     } catch (err) {
-      console.warn('[Firecrawl] /extract failed:', err);
+      console.warn('[Firecrawl] json extraction handling failed:', err);
     }
 
-    // Step 4: If /extract didn't give us services/locations, scrape priority pages and parse markdown
+    // Step 4: If the JSON extraction didn't give us services/locations, scrape priority pages and parse markdown
+    await mapDone;
     if (services.length === 0 || locations.length === 0) {
       console.log(`[Firecrawl] Missing data (services=${services.length}, locations=${locations.length}), scraping priority pages...`);
 
       const pagesContent: string[] = homepageMarkdown ? [homepageMarkdown] : [];
 
-      // Scrape up to 4 additional priority pages
-      for (const pageUrl of urlsToScrape.slice(1, 5)) {
-        try {
-          const pageResult = await firecrawlFetch('/scrape', {
-            url: pageUrl,
-            formats: ['markdown'],
-            onlyMainContent: true,
-          }) as { success: boolean; data?: { markdown?: string } };
-
-          if (pageResult.success && pageResult.data?.markdown) {
-            pagesContent.push(pageResult.data.markdown);
-            console.log(`[Firecrawl] Scraped ${pageUrl} (${pageResult.data.markdown.length} chars)`);
+      // Scrape up to 4 additional priority pages, side by side so the round
+      // costs one page limit, not four. A page that fails is skipped.
+      const pageLimit = Math.min(FIRECRAWL_LIMITS.pageMs, remainingMs());
+      const pageResults = await Promise.all(
+        urlsToScrape.slice(1, 5).map(async (pageUrl) => {
+          try {
+            const pageResult = await firecrawlFetch('/scrape', buildPageScrapeBody(pageUrl), pageLimit, host) as {
+              success?: boolean;
+              data?: { markdown?: string };
+            };
+            if (pageResult.success !== false && pageResult.data?.markdown) {
+              console.log(`[Firecrawl] Scraped ${pageUrl} (${pageResult.data.markdown.length} chars)`);
+              return pageResult.data.markdown;
+            }
+          } catch {
+            // skip failed pages
           }
-        } catch {
-          // skip failed pages
-        }
-      }
+          return null;
+        }),
+      );
+      for (const markdown of pageResults) if (markdown) pagesContent.push(markdown);
 
       if (pagesContent.length > 0) {
         const allContent = pagesContent.join('\n\n');

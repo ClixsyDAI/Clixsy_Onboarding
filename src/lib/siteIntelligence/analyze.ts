@@ -11,6 +11,9 @@ import type { Branding, SiteInsights, TechStack, Metrics, Evidence, SiteIntellig
 import { siteInsightsSchema, brandingSchema, techStackSchema, metricsSchema } from './schemas';
 import { buildPrefillMap } from './field-mapping';
 import { buildQuestionOverrides } from './question-overrides';
+import { normaliseScanUrl } from './normalise-url';
+import { hostResolves } from './reachability';
+import { ScanError, failureRecordFields, toScanError } from './scan-errors';
 
 function extractDomain(url: string): string {
   try {
@@ -21,6 +24,8 @@ function extractDomain(url: string): string {
 }
 
 function normalizeUrl(url: string): string {
+  const n = normaliseScanUrl(url);
+  if (n.ok) return n.url;
   if (!url.startsWith('http://') && !url.startsWith('https://')) {
     url = 'https://' + url;
   }
@@ -343,9 +348,19 @@ export async function runSiteAnalysis(
     throw new Error('Site intelligence record not found');
   }
 
-  const websiteUrl = record.website_url;
+  let websiteUrl = record.website_url;
 
   try {
+    const normalised = normaliseScanUrl(websiteUrl);
+    if (!normalised.ok) {
+      throw new ScanError('invalid_address', `stored address rejected (${normalised.reason}): ${String(websiteUrl).slice(0, 120)}`);
+    }
+    websiteUrl = normalised.url;
+    // Before any provider spends a credit: a domain that does not resolve cannot be scanned.
+    if (!(await hostResolves(normalised.host))) {
+      throw new ScanError('site_unreachable', `DNS lookup found no such host: ${normalised.host}`, normalised.host);
+    }
+
     // Build provider list
     const providers: SiteIntelligenceProvider[] = [];
     const providersUsed = { firecrawl: false, wappalyzer: false, builtwith: false, pagespeed: false };
@@ -385,6 +400,9 @@ export async function runSiteAnalysis(
 
     const successfulResults: ProviderResult[] = [];
     const errors: string[] = [];
+    // The scanner (Firecrawl) is the only provider that reads the page, so its
+    // classified failure is the cause to report when the scan comes back empty.
+    let scannerFailure: ScanError | undefined;
 
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') {
@@ -392,11 +410,12 @@ export async function runSiteAnalysis(
       } else {
         errors.push(`${providers[i].name}: ${result.reason}`);
         console.error(`Provider ${providers[i].name} failed:`, result.reason);
+        if (providers[i].name === 'firecrawl') scannerFailure = toScanError(result.reason, normalised.host);
       }
     });
 
     if (successfulResults.length === 0) {
-      throw new Error(`All providers failed: ${errors.join('; ')}`);
+      throw scannerFailure ?? new ScanError('scanner_unavailable', `All providers failed: ${errors.join('; ')}`, normalised.host);
     }
 
     // Merge results
@@ -467,8 +486,9 @@ export async function runSiteAnalysis(
           '— providers fulfilled but extracted no brand_name, primary_services, or primary_locations.'
         );
       }
-      throw new Error(
-        'Could not extract usable information from this website. It may be unreachable, blocked, or have no readable content.'
+      throw (
+        scannerFailure ??
+        new ScanError('no_content', 'providers fulfilled but extracted no services, locations, phone, address or key pages', normalised.host)
       );
     }
 
@@ -505,8 +525,15 @@ export async function runSiteAnalysis(
       .eq('id', recordId);
 
   } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : 'Unknown analysis error';
-    console.error('Site analysis failed:', errorMessage);
+    // The record's `error` is read back by the client's status poll, so it
+    // holds only the class's client-safe message. The precise cause goes to
+    // the log and to the record's evidence, which the client never sees.
+    const failure = failureRecordFields(err, String(websiteUrl), extractDomain(String(websiteUrl)));
+    const errorMessage = failure.error;
+    console.error(
+      `Site analysis failed (${failure.cls}) for record ${recordId}: ${failure.staffDetail}`,
+      err instanceof ScanError ? '' : err,
+    );
 
     // SURVIVING SILENT WRITE (3 of 3). The failure-marking write is itself
     // silent, so a refused update leaves the record stuck at 'running' and the
@@ -520,6 +547,7 @@ export async function runSiteAnalysis(
         status: 'failed',
         completed_at: new Date().toISOString(),
         error: errorMessage,
+        evidence: failure.evidence,
       })
       .eq('id', recordId);
   }

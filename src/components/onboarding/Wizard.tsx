@@ -10,7 +10,9 @@ import WebsiteSnapshot from './WebsiteSnapshot';
 import WelcomeModal from './WelcomeModal';
 import WelcomeAccessWizard from './WelcomeAccessWizard';
 import AnalyzePanel, { type AnalyzeState } from './AnalyzePanel';
+import { SCAN_CONNECTION_MESSAGE as ANALYZE_CONNECTION_MESSAGE } from '@/lib/siteIntelligence/scan-errors';
 import { clampInitialStep } from '@/lib/onboarding/wizard-state';
+import { visibleErrors, errorsAfterBlur } from '@/lib/onboarding/field-feedback';
 import ThankYou from './ThankYou';
 import { getTransitionMessage, getWelcomeMessage } from '@/lib/onboarding/transition-messages';
 import type { TransitionMessage } from '@/lib/onboarding/transition-messages';
@@ -151,6 +153,10 @@ export default function Wizard({
       .map(([key]) => key);
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // Which fields the client has used on this step, and whether they have
+  // pressed Next/Submit. Errors only show for used fields until then.
+  const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({});
+  const [attempted, setAttempted] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
@@ -338,10 +344,10 @@ export default function Wizard({
           // to the session (which may be a stale prior record).
           body: JSON.stringify({ token, recordId }),
         });
-        const body = await res.json();
+        const body = await res.json().catch(() => ({}));
         if (!res.ok) {
           setAnalyzeState('failed');
-          setAnalyzeError(body.error ?? 'Status check failed');
+          setAnalyzeError(body.error ?? ANALYZE_CONNECTION_MESSAGE);
           return;
         }
         if (body.status === 'completed') {
@@ -358,13 +364,13 @@ export default function Wizard({
         }
         if (body.status === 'failed') {
           setAnalyzeState('failed');
-          setAnalyzeError(body.error ?? 'Analysis failed');
+          setAnalyzeError(body.error ?? ANALYZE_CONNECTION_MESSAGE);
           return;
         }
         analyzePollTimerRef.current = setTimeout(tick, ANALYZE_POLL_INTERVAL_MS);
-      } catch (err) {
+      } catch {
         setAnalyzeState('failed');
-        setAnalyzeError(err instanceof Error ? err.message : 'Network error');
+        setAnalyzeError(ANALYZE_CONNECTION_MESSAGE);
       }
     };
     tick();
@@ -394,10 +400,10 @@ export default function Wizard({
         },
         body: JSON.stringify({ token, websiteUrl: url }),
       });
-      const body = await res.json();
+      const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         setAnalyzeState('failed');
-        setAnalyzeError(body.error ?? 'Could not start analysis');
+        setAnalyzeError(body.error ?? ANALYZE_CONNECTION_MESSAGE);
         return;
       }
       // Capture the recordId for THIS analysis cycle. The closure
@@ -408,16 +414,16 @@ export default function Wizard({
       const newRecordId: string | undefined = typeof body.recordId === 'string' ? body.recordId : undefined;
       if (!newRecordId) {
         setAnalyzeState('failed');
-        setAnalyzeError('Server did not return a recordId');
+        setAnalyzeError(ANALYZE_CONNECTION_MESSAGE);
         return;
       }
       // Server may return reused=true (cache hit) with status=completed —
       // either way, kick off the poll loop which will read terminal
       // state on the first tick.
       pollAnalyzeStatus(newRecordId);
-    } catch (err) {
+    } catch {
       setAnalyzeState('failed');
-      setAnalyzeError(err instanceof Error ? err.message : 'Network error');
+      setAnalyzeError(ANALYZE_CONNECTION_MESSAGE);
     }
   }, [answers, token, pollAnalyzeStatus, isAmBypass, amToken]);
 
@@ -485,7 +491,7 @@ export default function Wizard({
       pollAnalyzeStatus(recordId);
     } else if (status === 'failed') {
       setAnalyzeState('failed');
-      setAnalyzeError(error ?? 'We could not analyze your website.');
+      setAnalyzeError(error ?? ANALYZE_CONNECTION_MESSAGE);
     }
   }, [pendingSiteIntelligence, analyzeState, pollAnalyzeStatus]);
 
@@ -646,6 +652,21 @@ export default function Wizard({
     setSaveError(null);
   }, [currentStep?.key]);
 
+  // A new step starts with nothing used and nothing attempted.
+  useEffect(() => {
+    setTouchedFields({});
+    setAttempted(false);
+  }, [currentStepIndex]);
+
+  // The client has left a field: mark it used and show its own validation
+  // result (and only its own; the rest wait for Next).
+  const handleFieldBlur = (name: string) => {
+    setTouchedFields((prev) => (prev[name] ? prev : { ...prev, [name]: true }));
+    if (currentStep.isReviewStep) return;
+    const validation = validateStepDataForVersion(flowVersion, currentStep.key, stepAnswers, vertical);
+    setErrors((prev) => errorsAfterBlur(prev, name, validation.success ? undefined : validation.errors));
+  };
+
   // Save step to server
   const saveStep = async (completed: boolean): Promise<boolean> => {
     setIsSaving(true);
@@ -750,6 +771,7 @@ export default function Wizard({
     if (!currentStep.isReviewStep) {
       const validation = validateStepDataForVersion(flowVersion, currentStep.key, stepAnswers, vertical);
       if (!validation.success && validation.errors) {
+        setAttempted(true);
         setErrors(validation.errors);
         return;
       }
@@ -809,6 +831,7 @@ export default function Wizard({
     // Validate final step
     const validation = validateStepDataForVersion(flowVersion, currentStep.key, stepAnswers, vertical);
     if (!validation.success && validation.errors) {
+      setAttempted(true);
       setErrors(validation.errors);
       return;
     }
@@ -1348,7 +1371,7 @@ export default function Wizard({
             ) : currentStep.key === 'access_checklist' ? (
               <AccessChecklistStep
                 values={stepAnswers}
-                errors={errors}
+                errors={visibleErrors(errors, touchedFields, attempted)}
                 onChange={handleFieldChange}
               />
             ) : currentStep.isReviewStep ? (
@@ -1357,8 +1380,9 @@ export default function Wizard({
               <StepRenderer
                 step={currentStep}
                 values={stepAnswers}
-                errors={errors}
+                errors={visibleErrors(errors, touchedFields, attempted)}
                 onChange={handleFieldChange}
+                onFieldBlur={handleFieldBlur}
                 questionOverrides={siteIntelligence?.question_overrides}
                 prefillMap={siteIntelligence?.prefill_map}
                 vertical={vertical}

@@ -31,6 +31,8 @@ interface StepRendererProps {
   values: Record<string, unknown>;
   errors: Record<string, string>;
   onChange: (name: string, value: unknown) => void;
+  /** Fired when focus leaves a field's wrapper; the wizard uses it to mark the field as used. */
+  onFieldBlur?: (name: string) => void;
   questionOverrides?: Record<string, QuestionOverride> | null;
   prefillMap?: Record<string, PrefillEntry> | null;
   /**
@@ -468,7 +470,7 @@ function resolveDynamicOptions(
   return selected.map((v) => ({ value: v, label: labelLookup.get(v) ?? v }));
 }
 
-export default function StepRenderer({ step, values, errors, onChange, questionOverrides, prefillMap, vertical }: StepRendererProps) {
+export default function StepRenderer({ step, values, errors, onChange, onFieldBlur, questionOverrides, prefillMap, vertical }: StepRendererProps) {
   // Track dismissed confirmations so we show original field if user says "No"
   const [dismissedOverrides, setDismissedOverrides] = useState<Set<string>>(new Set());
 
@@ -964,7 +966,7 @@ export default function StepRenderer({ step, values, errors, onChange, questionO
             return (
               <Fragment key={field.name}>
                 {headerNode}
-                <div className="md:col-span-2">
+                <div className="md:col-span-2" onBlur={() => onFieldBlur?.(field.name)}>
                   {field.videoUrl && field.videoTitle && (
                     <VideoTutorial url={field.videoUrl} title={field.videoTitle} />
                   )}
@@ -985,7 +987,7 @@ export default function StepRenderer({ step, values, errors, onChange, questionO
           return (
             <Fragment key={field.name}>
               {headerNode}
-              <div className={spanFull ? 'md:col-span-2' : ''}>
+              <div className={spanFull ? 'md:col-span-2' : ''} onBlur={() => onFieldBlur?.(field.name)}>
                 {field.videoUrl && field.videoTitle && (
                   <VideoTutorial url={field.videoUrl} title={field.videoTitle} />
                 )}
