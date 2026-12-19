@@ -46,6 +46,7 @@ import {
   type OnboardingSession,
 } from '@/lib/supabase/server';
 import { onboardingStepsV2 } from './steps-v2';
+import { isTestWorkbookId } from './test-clients';
 
 const SHEETS_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -396,6 +397,20 @@ export async function exportSubmissionToSheet(
       client?.workbook_id !== null && client?.workbook_id !== undefined
         ? String(client.workbook_id).trim()
         : '';
+
+    if (isTestWorkbookId(workbookId)) {
+      await recordAuditEvent(
+        session.id,
+        'sheet_export_skipped_test',
+        { workbookId },
+        {
+          clientId: session.client_id,
+          route: SHEET_EXPORT_ROUTE,
+          succeeded: 'the test session is intact; the roster sheet and pm_tracker_pushes were deliberately not touched',
+        },
+      );
+      return;
+    }
 
     // Bounded and reported for the same reason as its siblings: this helper is
     // shared with two request-path callers, so the bound is passed in here

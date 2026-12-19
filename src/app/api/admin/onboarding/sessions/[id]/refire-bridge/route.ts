@@ -3,6 +3,7 @@ import { createServiceRoleClient, type OnboardingSession } from '@/lib/supabase/
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
 import { fireDashboardClientBridge } from '@/lib/onboarding/dashboard-bridge';
 import { exportSubmissionToSheet } from '@/lib/onboarding/sheet-export';
+import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
 
 /**
  * POST /api/admin/onboarding/sessions/[id]/refire-bridge
@@ -73,6 +74,20 @@ export async function POST(
     }
     if (!session) {
       return NextResponse.json({ error: 'Session not found', id }, { status: 404 });
+    }
+    const { data: owner, error: ownerError } = await supabase
+      .from('clients')
+      .select('workbook_id')
+      .eq('id', session.client_id)
+      .maybeSingle<{ workbook_id: string | null }>();
+    if (ownerError) {
+      return NextResponse.json(
+        { error: 'Lookup failed', detail: ownerError.message },
+        { status: 500 }
+      );
+    }
+    if (isTestWorkbookId(owner?.workbook_id)) {
+      return NextResponse.json({ error: 'test_session', id }, { status: 409 });
     }
     if (session.status !== 'submitted') {
       return NextResponse.json(
