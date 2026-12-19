@@ -55,6 +55,12 @@ async function main() {
     throw Object.assign(new Error('getaddrinfo ENOTFOUND nonexistent-d1401-test.invalid'), { code: 'ENOTFOUND' });
   };
   assert((await hostResolves('nonexistent-d1401-test.invalid', notFound)) === false, 'ENOTFOUND -> does not resolve');
+  for (const code of ['EAI_NONAME', 'EAI_NODATA', 'NXDOMAIN']) {
+    const gone = async () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    assert((await hostResolves('nonexistent-d1401-test.invalid', gone)) === false, `${code} -> does not resolve`);
+  }
   const resolverBroken = async () => {
     throw Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' });
   };

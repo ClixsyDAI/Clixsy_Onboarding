@@ -392,6 +392,18 @@ export async function exportSubmissionToSheet(
         },
         normaliseAuditFault(clientStatus, clientErr, 'the client lookup was refused with no error body'),
       );
+      await recordAuditEvent(
+        session.id,
+        'sheet_export_failed',
+        { stage: 'client_lookup', error: clientErr.message },
+        {
+          clientId: session.client_id,
+          route: SHEET_EXPORT_ROUTE,
+          succeeded:
+            'the submission itself is committed; the export did not run because the client could not be read, so re-run the export for this session',
+        },
+      );
+      return;
     }
     const workbookId =
       client?.workbook_id !== null && client?.workbook_id !== undefined

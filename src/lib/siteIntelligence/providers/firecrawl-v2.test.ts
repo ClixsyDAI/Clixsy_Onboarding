@@ -12,6 +12,7 @@
 //   3. every outbound call carries a time limit
 // fetch is stubbed; nothing here touches the network or spends a credit.
 
+import { DNS_CHECK_TIMEOUT_MS } from '../reachability';
 import { FirecrawlProvider, buildMapBody, buildHomepageScrapeBody, buildPageScrapeBody, parseMapLinks, FIRECRAWL_LIMITS } from './firecrawl';
 import { ScanError, classifyFirecrawlHttp, classifyFetchFailure, clientMessageFor, failureRecordFields, toScanError, SCAN_CONNECTION_MESSAGE } from '../scan-errors';
 
@@ -196,7 +197,7 @@ async function main() {
     assert(calls.length > 0 && calls.every((c) => c.signal instanceof AbortSignal), 'every fetch carries an AbortSignal');
     const ms = FIRECRAWL_LIMITS;
     assert(ms.mapMs <= 10_000 && ms.homepageMs <= 50_000 && ms.pageMs <= 15_000 && ms.totalMs <= 70_000, 'limits: map 10 s, homepage 50 s, page 15 s, total 70 s');
-    assert(ms.homepageMs + ms.pageMs + 3_000 < 90_000, 'homepage + page round + DNS check fit the 90 s client window with room to spare');
+    assert(ms.homepageMs + ms.pageMs + DNS_CHECK_TIMEOUT_MS < 90_000, 'homepage + page round + DNS check fit the 90 s client window with room to spare');
   }
 
   // =========================================================
@@ -246,10 +247,25 @@ async function main() {
     assert(!!slow && /took too long/.test(slow.message) && /continue manually/.test(slow.message), 'timeout message says it took too long and offers manual');
   }
 
-  console.log('--- a 200 with success:false is not read as an empty scan ---');
+  console.log('--- a 200 with success:false is classified by its own error text ---');
   {
-    const e = await failureOf(() => ({ status: 200, body: { success: false, error: 'something' } }));
-    assert(e?.cls === 'scanner_unavailable', '200 success:false -> scanner_unavailable');
+    const unknown = await failureOf(() => ({ status: 200, body: { success: false, error: 'something' } }));
+    assert(unknown?.cls === 'scanner_unavailable', 'unrecognised success:false text -> scanner_unavailable');
+    assert(!!unknown && unknown.staffDetail.includes('something'), 'staff detail keeps the body error text');
+    const causes: [unknown, string][] = [
+      [{ success: false, code: 'SCRAPE_DNS_RESOLUTION_ERROR', error: 'DNS resolution error for nope-d1401.com. Please check the domain.' }, 'site_unreachable'],
+      [{ success: false, error: 'Specified URL is failing to load in the browser. Error code: ERR_NAME_NOT_RESOLVED' }, 'site_unreachable'],
+      [{ success: false, error: 'Specified URL is failing to load in the browser. Error code: ERR_CONNECTION_REFUSED' }, 'site_unreachable'],
+      [{ success: false, error: 'Specified URL is failing to load in the browser. Error code: ERR_CERT_DATE_INVALID' }, 'site_unreachable'],
+      [{ success: false, code: 'SCRAPE_SSL_ERROR', error: 'An SSL error occurred' }, 'site_unreachable'],
+      [{ success: false, code: 'SCRAPE_TIMEOUT', error: 'Scrape timed out' }, 'timeout'],
+    ];
+    for (const [body, want] of causes) {
+      const e = await failureOf(() => ({ status: 200, body }));
+      assert(e?.cls === want, `200 ${JSON.stringify(body)} -> ${want} (got ${e?.cls})`);
+    }
+    const dns = await failureOf(() => ({ status: 200, body: causes[0][0] }));
+    assert(!!dns && /couldn't reach/.test(dns.message) && !/scanner/i.test(dns.message), 'a DNS failure never blames our scanner');
   }
 
   // =========================================================
