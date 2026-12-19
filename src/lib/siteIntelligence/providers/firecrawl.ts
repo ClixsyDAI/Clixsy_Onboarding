@@ -12,6 +12,7 @@ import {
   passesServiceHygiene,
   stripHtmlTags,
 } from '../extraction-sanitisers';
+import { THIN_PAGE_CHARS, buildCorpus, isGroundedAddress, isGroundedEmail, isGroundedPhone, isGroundedText } from '../grounding';
 import { parse as parseHtml } from 'node-html-parser';
 import { ScanError, classifyFetchFailure, classifyFirecrawlFailureBody, classifyFirecrawlHttp } from '../scan-errors';
 
@@ -171,6 +172,8 @@ function prioritizeUrls(urls: string[], baseUrl: string): string[] {
   for (const url of urls) {
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      if (parsed.username || parsed.password) continue;
       if (parsed.hostname !== domain) continue;
       const path = parsed.pathname.toLowerCase().replace(/\/$/, '');
       let score = 100;
@@ -372,6 +375,7 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     let homepageMarkdown = '';
     let homepageHtml = '';
     let pageTitle = '';
+    let metaText = '';
     let homepageJson: Record<string, unknown> | undefined;
     try {
       // One combined call: markdown, rawHtml, links, screenshot and the JSON
@@ -408,6 +412,10 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
 
         const metadata = d.metadata as Record<string, unknown> | undefined;
         if (metadata) {
+          metaText = Object.values(metadata)
+            .flatMap((v) => (Array.isArray(v) ? v : [v]))
+            .filter((v): v is string => typeof v === 'string')
+            .join('\n');
           // v2 metadata fields can be a string or an array of strings.
           if (Array.isArray(metadata.title) && typeof metadata.title[0] === 'string') {
             metadata.title = metadata.title[0];
@@ -510,12 +518,17 @@ the brand name. Those are usually SEO copy that combines services and
 geography.
 
 Examples of CORRECT brand_name extraction:
-  Page title: "BelRed Heating, Cooling, Plumbing & Electrical Services in Seattle, WA"
-  → brand_name: "BelRed"
-  Page title: "Utah Personal Injury Attorney - Good Guys Injury Law"
-  → brand_name: "Good Guys Injury Law"
-  Page title: "HVAC, Plumbing & Electrical Services in Ohio"
-  → brand_name: whatever the logo or footer copyright says (e.g. "ARCO Comfort Air")
+  Page title: "Acme Heating, Cooling & Plumbing Services in Springfield"
+  → brand_name: "Acme"
+  Page title: "Personal Injury Attorney - Smith & Jones Law"
+  → brand_name: "Smith & Jones Law"
+  Page title: "HVAC, Plumbing & Electrical Services"
+  → brand_name: whatever the logo or footer copyright says
+
+Only return values that are written on the page. If the page does not
+state a business name, phone, email, address, service or location, leave
+that field empty. Never invent or guess a value, and never copy the
+examples above.
 
 If you cannot find a short brand label in the logo or footer, return
 the shortest non-meta-title candidate you can find. Never return a
@@ -629,8 +642,14 @@ cms_platform per the schema.`,
 
       if (homepageJson) {
         const d = homepageJson;
-        if (d.business_name && typeof d.business_name === 'string') brandName = d.business_name;
-        if (d.business_summary && typeof d.business_summary === 'string') {
+        const corpus = buildCorpus([homepageMarkdown, homepageHtml, pageTitle, metaText]);
+        const dropped: string[] = [];
+        const grounded = (field: string, ok: boolean) => {
+          if (!ok) dropped.push(field);
+          return ok;
+        };
+        if (d.business_name && typeof d.business_name === 'string' && grounded('business_name', isGroundedText(d.business_name, corpus))) brandName = d.business_name;
+        if (d.business_summary && typeof d.business_summary === 'string' && grounded('business_summary', homepageMarkdown.trim().length >= THIN_PAGE_CHARS)) {
           // LLM occasionally echoes markdown image/link syntax back into
           // the summary field. Same sanitisation as the fallback parser.
           // Stage 11 / Fix 3: also run the hygiene check — drop summaries
@@ -649,14 +668,14 @@ cms_platform per the schema.`,
         // because of this filter.
         if (Array.isArray(d.primary_services)) {
           for (const svc of d.primary_services) {
-            if (typeof svc === 'string' && svc.trim() && passesServiceHygiene(svc)) {
+            if (typeof svc === 'string' && svc.trim() && passesServiceHygiene(svc) && grounded('service', isGroundedText(svc, corpus))) {
               services.push({ name: svc.trim(), confidence: 0.85, evidence: [{ source_url: websiteUrl, excerpt: 'Primary service from website' }] });
             }
           }
         }
         if (Array.isArray(d.secondary_services)) {
           for (const svc of d.secondary_services) {
-            if (typeof svc === 'string' && svc.trim() && passesServiceHygiene(svc)) {
+            if (typeof svc === 'string' && svc.trim() && passesServiceHygiene(svc) && grounded('service', isGroundedText(svc, corpus))) {
               services.push({ name: svc.trim(), confidence: 0.60, evidence: [{ source_url: websiteUrl, excerpt: 'Secondary service from website' }] });
             }
           }
@@ -669,7 +688,7 @@ cms_platform per the schema.`,
           // sanitiseLocations drops the obvious junk; the prompt update
           // above tells the LLM to stop producing them in the first place.
           const cleanLocs = sanitiseLocations(
-            d.locations_cities.filter((v): v is string => typeof v === 'string')
+            d.locations_cities.filter((v): v is string => typeof v === 'string' && grounded('location', isGroundedText(v, corpus)))
           );
           for (let i = 0; i < cleanLocs.length; i++) {
             const loc = cleanLocs[i];
@@ -678,9 +697,10 @@ cms_platform per the schema.`,
             }
           }
         }
-        if (d.phone && typeof d.phone === 'string') phone = d.phone;
-        if (d.email && typeof d.email === 'string') email = d.email;
-        if (d.address && typeof d.address === 'string') address = d.address;
+        if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, corpus))) phone = d.phone;
+        if (d.email && typeof d.email === 'string' && grounded('email', isGroundedEmail(d.email, corpus))) email = d.email;
+        if (d.address && typeof d.address === 'string' && grounded('address', isGroundedAddress(d.address, corpus))) address = d.address;
+        if (dropped.length) console.log(`[Firecrawl] dropped extracted values not found on the page: ${dropped.join(',')}`);
         if (Array.isArray(d.brand_colors)) for (const c of d.brand_colors) { if (typeof c === 'string') colors.push(c); }
         if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string') fonts.push(f); }
 

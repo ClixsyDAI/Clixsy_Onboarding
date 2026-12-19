@@ -65,7 +65,9 @@ const MAP_FIXTURE = {
 const SCRAPE_FIXTURE = {
   success: true,
   data: {
-    markdown: '# Cellino Law\n\nWe fight for injured people.',
+    markdown:
+      '# Cellino Law\n\nWe fight for injured people across Northern California. Cellino Law is a Sacramento personal injury firm that represents people hurt in car accidents and truck accidents, and families dealing with a wrongful death. ' +
+      'Our offices serve Sacramento and Fresno. Call (916) 555-0123 or email info@cellinolaw.com for a free consultation about your case, and we will explain every option available to you.',
     rawHtml: HOME_HTML,
     links: ['https://www.facebook.com/cellinolaw', 'https://www.linkedin.com/company/cellino'],
     screenshot: 'https://storage.googleapis.com/screenshots/cellino.png',
@@ -168,6 +170,51 @@ async function main() {
     assert(pageCalls.length > 0 && pageCalls.length <= 4, `1 to 4 priority-page scrapes (got ${pageCalls.length})`);
     assert(pageCalls.some((c) => String(c.body.url).includes('about-us')), 'about page picked from { url } map links');
     assert(pageCalls.every((c) => !String(c.body.url).includes('blog.other.com')), 'off-site map links skipped');
+  }
+
+  console.log('--- thin page (example.com): invented extraction is discarded ---');
+  {
+    const thin = {
+      success: true,
+      data: {
+        markdown: '# Example Domain\n\nThis domain is for use in illustrative examples in documents.',
+        rawHtml: '<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1></body></html>',
+        metadata: { title: 'Example Domain', sourceURL: 'https://example.com' },
+        json: {
+          business_name: 'ARCO Comfort Air',
+          business_summary: 'ARCO Comfort Air provides HVAC services in Columbus.',
+          primary_services: ['Consulting', 'Project Management'],
+          secondary_services: ['Heating Repair'],
+          locations_cities: ['Columbus', 'Seattle'],
+          phone: '(555) 123-4567',
+          email: 'hello@arco.example',
+          address: '123 Main St, Columbus, OH 43215',
+        },
+      },
+    };
+    const calls = stubFetch((url) =>
+      url.endsWith('/v2/map')
+        ? { status: 200, body: { success: true, links: [{ url: 'http://127.0.0.1:80@example.com' }, { url: 'ftp://example.com/about' }, { url: 'https://example.com/about' }] } }
+        : { status: 200, body: thin },
+    );
+    const result = await runProvider('https://example.com');
+    const i = result.insights;
+    assert(i?.brand_name === 'Example Domain', `brand is the page's own title, not the invented one (got ${i?.brand_name})`);
+    assert((i?.primary_services ?? []).length === 0 && (i?.secondary_services ?? []).length === 0, 'invented services dropped');
+    assert((i?.primary_locations ?? []).length === 0 && (i?.secondary_locations ?? []).length === 0, 'invented locations dropped');
+    assert(!i?.contact_public?.phone && !i?.contact_public?.email && !i?.contact_public?.address, 'invented phone, email and address dropped');
+    assert(!JSON.stringify(result).includes('ARCO') && !JSON.stringify(result).includes('555'), 'nothing invented anywhere in the result');
+    const scraped = calls.filter((c) => c.url.endsWith('/v2/scrape')).map((c) => String(c.body.url));
+    assert(scraped.every((u) => !u.includes('@') && !u.startsWith('ftp:')), 'priority pages never include userinfo or non-http map links');
+  }
+
+  console.log('--- the extraction prompt carries no real brand, phone or address ---');
+  {
+    const calls = stubFetch((url) => (url.endsWith('/v2/map') ? { status: 200, body: MAP_FIXTURE } : { status: 200, body: SCRAPE_FIXTURE }));
+    await runProvider();
+    const scrape = calls.find((c) => c.url.endsWith('/v2/scrape'))!;
+    const jsonFmt = (scrape.body.formats as unknown[]).find((f) => typeof f === 'object') as { prompt: string };
+    assert(!/BelRed|ARCO|Good Guys/i.test(jsonFmt.prompt), 'no real client names in the prompt examples');
   }
 
   console.log('--- a map failure alone does not fail the scan ---');
