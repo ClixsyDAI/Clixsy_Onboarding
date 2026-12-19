@@ -53,7 +53,7 @@ export class ScanError extends Error {
 }
 
 const TARGET_SITE_FAILED =
-  /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_CERT|ERR_SSL|ERR_TUNNEL|ERR_ADDRESS|net::ERR|ENOTFOUND|getaddrinfo|dns|failing to load|could not resolve|unreachable|not reachable|site can.?t be reached|ssl/i;
+  /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_CERT|ERR_SSL|ERR_TUNNEL|ERR_ADDRESS|net::ERR|ENOTFOUND|getaddrinfo|dns|failing to load|could not resolve|resolution error|SITE_ERROR|unreachable|not reachable|site can.?t be reached|ssl/i;
 const UNSUPPORTED_SITE = /UNSUPPORTED_SITE|do not support this site/i;
 
 interface FirecrawlErrorBody {
@@ -92,6 +92,23 @@ export function classifyFirecrawlHttp(
   if (status === 408 || status === 504) return new ScanError('timeout', detail, host);
   if (status >= 500 && TARGET_SITE_FAILED.test(blob)) return new ScanError('site_unreachable', detail, host);
   // 404, 410 / ENDPOINT_REMOVED, 5xx, and a 4xx that means our own request was wrong.
+  return new ScanError('scanner_unavailable', detail, host);
+}
+
+/**
+ * Classify an HTTP 200 whose body says success=false. Firecrawl reports a
+ * site it could not load (no such domain, refused connection, bad certificate)
+ * this way, so the body's own error text decides the cause.
+ */
+export function classifyFirecrawlFailureBody(endpoint: string, body: unknown, host?: string): ScanError {
+  const b = (body && typeof body === 'object' ? body : {}) as { code?: unknown; error?: unknown; message?: unknown };
+  const code = typeof b.code === 'string' ? b.code : '';
+  const error = typeof b.error === 'string' ? b.error : typeof b.message === 'string' ? b.message : '';
+  const detail = `Firecrawl ${endpoint} -> HTTP 200 with success=false${code ? ` ${code}` : ''}${error ? `: ${error}` : ''}`.slice(0, 400);
+  const blob = `${code} ${error}`;
+  if (UNSUPPORTED_SITE.test(blob)) return new ScanError('no_content', detail, host);
+  if (TARGET_SITE_FAILED.test(blob)) return new ScanError('site_unreachable', detail, host);
+  if (/timeout|timed out/i.test(blob)) return new ScanError('timeout', detail, host);
   return new ScanError('scanner_unavailable', detail, host);
 }
 

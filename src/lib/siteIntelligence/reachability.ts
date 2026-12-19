@@ -1,6 +1,8 @@
 import { promises as dns } from 'node:dns';
 
-export const DNS_CHECK_TIMEOUT_MS = 3_000;
+export const DNS_CHECK_TIMEOUT_MS = 8_000;
+
+const NO_SUCH_HOST: ReadonlySet<string> = new Set(['ENOTFOUND', 'ENODATA', 'EAI_NONAME', 'EAI_NODATA', 'NXDOMAIN']);
 
 type Lookup = (host: string) => Promise<unknown>;
 
@@ -24,7 +26,7 @@ export async function hostResolves(
     return result === 'ok' || result === 'timeout';
   } catch (err) {
     const code = (err as { code?: string } | null)?.code;
-    return !(code === 'ENOTFOUND' || code === 'ENODATA');
+    return !(code && NO_SUCH_HOST.has(code));
   } finally {
     if (timer) clearTimeout(timer);
   }
