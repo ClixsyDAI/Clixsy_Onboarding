@@ -269,6 +269,60 @@ export async function updateSessionStep(
   return true;
 }
 
+export interface OnboardingAnswerDraft {
+  session_id: string;
+  step_key: string;
+  answers: Record<string, unknown>;
+  updated_at: string;
+}
+
+// Edits made after submission, held per step until the client resubmits
+// (migration 013). Throws on a read failure so a caller never mistakes
+// "could not read" for "no drafts".
+export async function getSessionDrafts(sessionId: string): Promise<OnboardingAnswerDraft[]> {
+  const supabase = createServiceRoleClient();
+  const { data, error } = await supabase
+    .from('onboarding_answer_drafts')
+    .select('session_id, step_key, answers, updated_at')
+    .eq('session_id', sessionId);
+  if (error) throw new Error(`drafts read failed: ${error.message}`);
+  return (data || []) as OnboardingAnswerDraft[];
+}
+
+export async function upsertDraft(
+  sessionId: string,
+  stepKey: string,
+  answers: Record<string, unknown>,
+): Promise<boolean> {
+  const supabase = createServiceRoleClient();
+  const { error } = await supabase
+    .from('onboarding_answer_drafts')
+    .upsert(
+      { session_id: sessionId, step_key: stepKey, answers, updated_at: new Date().toISOString() },
+      { onConflict: 'session_id,step_key' },
+    );
+  if (error) {
+    console.error('Error upserting draft:', error);
+    return false;
+  }
+  return true;
+}
+
+export async function deleteDrafts(sessionId: string, stepKeys: string[]): Promise<boolean> {
+  if (stepKeys.length === 0) return true;
+  const supabase = createServiceRoleClient();
+  const { error } = await supabase
+    .from('onboarding_answer_drafts')
+    .delete()
+    .eq('session_id', sessionId)
+    .in('step_key', stepKeys);
+  if (error) {
+    console.error('Error deleting drafts:', error);
+    return false;
+  }
+  return true;
+}
+
 // ===========================================================================
 // AUDIT / OPEN-EVENT WRITES — surfaced, never swallowed
 // ===========================================================================

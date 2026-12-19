@@ -13,6 +13,7 @@ import {
 import { getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { checkSessionGuard as realCheckSessionGuard, decideAccess, type GuardResult, type SessionRow } from '@/lib/onboarding/session-guard';
 import { isAmBypassRequest } from '@/lib/onboarding/am-bypass';
+import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 
 // ---------------------------------------------------------------------------
 // Test-mode shim
@@ -243,6 +244,16 @@ export async function POST(request: NextRequest) {
       // submit path, and the two side effects stay independent.
       after(() => exportSubmissionToSheet(session));
     }
+
+    // Version 1 of the submitted answers (migration 013). Total: it logs and
+    // audits its own failure and never throws, so it cannot fail a submission
+    // that is already committed.
+    await recordOnboardingVersion({
+      session,
+      kind: 'submission',
+      isAmBypass,
+      route: 'POST /api/public/onboarding/submit',
+    });
 
     // Create audit event — suppressed for AM-bypass submissions (#4).
     //

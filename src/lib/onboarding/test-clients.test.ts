@@ -185,9 +185,14 @@ async function main() {
       const order = tablesTouched("DELETE");
       assert(
         order.join(",") ===
-          "onboarding_audit_events,onboarding_open_events,onboarding_field_edits,onboarding_reminders,onboarding_answers,client_brief_versions,onboarding_sessions,onboarding_site_intelligence,pm_tracker_pushes,clients",
-        "delete order: session children, brief versions, sessions, site intelligence, pushes, clients",
+          "onboarding_audit_events,onboarding_open_events,onboarding_field_edits,onboarding_reminders,onboarding_answer_drafts,onboarding_answers,client_brief_versions,onboarding_sessions,onboarding_site_intelligence,pm_tracker_pushes,onboarding_versions,clients",
+        "delete order: session children (drafts included), brief versions, sessions, site intelligence, pushes, onboarding versions, clients",
       );
+      const draftsDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("onboarding_answer_drafts"));
+      assert(!!draftsDelete && draftsDelete.url.includes(SESSION_ID), "drafts are deleted by the test sessions' ids");
+      const versionsDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("onboarding_versions"));
+      const versionsUrl = versionsDelete ? decodeURIComponent(versionsDelete.url) : "";
+      assert(versionsUrl.includes("is_test=eq.true") && versionsUrl.includes("workbook_id=like.test-%"), "onboarding_versions delete is limited to is_test rows with a test- workbook id");
       const clientsDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("/rest/v1/clients"));
       assert(!!clientsDelete && clientsDelete.url.includes(CLIENT_ID) && !clientsDelete.url.includes("real-1"), "clients delete targets only the test client id");
       const pmDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("pm_tracker_pushes"));

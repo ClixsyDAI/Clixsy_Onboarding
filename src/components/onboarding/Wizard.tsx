@@ -12,6 +12,7 @@ import WelcomeAccessWizard from './WelcomeAccessWizard';
 import AnalyzePanel, { type AnalyzeState } from './AnalyzePanel';
 import { SCAN_CONNECTION_MESSAGE as ANALYZE_CONNECTION_MESSAGE } from '@/lib/siteIntelligence/scan-errors';
 import { clampInitialStep } from '@/lib/onboarding/wizard-state';
+import { stableStringify } from '@/lib/onboarding/answer-diff';
 import { visibleErrors, errorsAfterBlur } from '@/lib/onboarding/field-feedback';
 import ThankYou from './ThankYou';
 import { getTransitionMessage, getWelcomeMessage } from '@/lib/onboarding/transition-messages';
@@ -105,6 +106,12 @@ interface WizardProps {
     status: string;
     error: string | null;
   } | null;
+  /**
+   * Edit after submission: a submitted v2 session reopened with
+   * ?view=edit. Every step is reachable, edits are held as drafts (never
+   * the saved answers) and the last step's button resubmits them.
+   */
+  editMode?: boolean;
 }
 
 export default function Wizard({
@@ -122,6 +129,7 @@ export default function Wizard({
   isAmBypass = false,
   amToken = null,
   pendingSiteIntelligence = null,
+  editMode = false,
 }: WizardProps) {
   // Phase 3 followup: siteIntelligence is now a state value, not just a
   // prop. Initial value comes from the server-side load (admin-flow
@@ -160,6 +168,12 @@ export default function Wizard({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
+  // What the server already holds for each step (saved answers with drafts over
+  // them), so edit mode saves a draft only for a step the client changed.
+  const persistedRef = useRef<Record<string, string>>(
+    Object.fromEntries(Object.entries(initialAnswers).map(([key, value]) => [key, stableStringify(value.answers)])),
+  );
+  const [changesReceived, setChangesReceived] = useState(false);
 
   // -----------------------------------------------------------
   // Phase 3 followup: client-side analyze state machine.
@@ -220,7 +234,7 @@ export default function Wizard({
   const pendingStepRef = useRef<number | null>(null);
   const pendingSubmitRef = useRef(false);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
-  const [isSubmitted, setIsSubmitted] = useState(sessionStatus === 'submitted');
+  const [isSubmitted, setIsSubmitted] = useState(sessionStatus === 'submitted' && !editMode);
   const [showWelcome, setShowWelcome] = useState(true);
 
   // G2: click guard against icon-nav races. `isNavigating` covers the brief
@@ -589,7 +603,7 @@ export default function Wizard({
       return;
     }
 
-    if (!showWelcome || isSubmitted) {
+    if (!showWelcome || isSubmitted || editMode) {
       setContentVisible(true);
       return;
     }
@@ -669,6 +683,11 @@ export default function Wizard({
 
   // Save step to server
   const saveStep = async (completed: boolean): Promise<boolean> => {
+    const savedKey = currentStep.key;
+    const savedJson = stableStringify(stepAnswers);
+    if (editMode && persistedRef.current[savedKey] === savedJson) {
+      return true;
+    }
     setIsSaving(true);
     setSaveError(null);
 
@@ -702,6 +721,7 @@ export default function Wizard({
         setCompletedStepsState((prev) => [...prev, currentStep.key]);
       }
 
+      persistedRef.current[savedKey] = savedJson;
       setLastSaved(new Date());
       return true;
     } catch (error) {
@@ -845,7 +865,7 @@ export default function Wizard({
 
     // Submit the session
     try {
-      const response = await fetch('/api/public/onboarding/submit', {
+      const response = await fetch(editMode ? '/api/public/onboarding/resubmit' : '/api/public/onboarding/submit', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -858,9 +878,13 @@ export default function Wizard({
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.error || 'Failed to submit');
+        const stepTitle = data.stepKey ? steps.find((s) => s.key === data.stepKey)?.title : null;
+        throw new Error(
+          stepTitle ? `${data.error || 'Failed to submit'}: ${stepTitle}` : data.error || 'Failed to submit',
+        );
       }
 
+      setChangesReceived(editMode);
       setIsSubmitted(true);
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : 'Failed to submit. Please try again.');
@@ -1031,7 +1055,7 @@ export default function Wizard({
   if (isSubmitted) {
     const companyName = businessName || clientName || '';
     const amName = accountManager?.trim() || '';
-    return <ThankYou companyName={companyName} accountManagerName={amName} token={token} isAmBypass={isAmBypass} amToken={amToken} flowVersion={flowVersion} />;
+    return <ThankYou companyName={companyName} accountManagerName={amName} token={token} isAmBypass={isAmBypass} amToken={amToken} flowVersion={flowVersion} changesReceived={changesReceived} />;
   }
 
   // Render "Almost There" review step
@@ -1299,6 +1323,21 @@ export default function Wizard({
             transition: 'opacity 0.5s ease, transform 0.5s ease',
           }}
         >
+          {editMode && (
+            <div className="mb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 p-4 bg-[var(--card)] border border-[var(--border2)] rounded-lg">
+              <p className="text-sm text-[var(--text)]">
+                You are editing your submitted answers. Your changes are kept for you and reach your
+                account manager only when you press <span className="font-semibold">Submit changes</span> on the last step.
+              </p>
+              <a
+                href={`/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}` : ''}`}
+                className="shrink-0 text-sm font-semibold text-[var(--text)] underline"
+              >
+                Leave without submitting
+              </a>
+            </div>
+          )}
+
           {/* Website Snapshot (shown on first step only) */}
           {showSnapshot && currentStepIndex === 0 && siteIntelligence && (
             <WebsiteSnapshot
@@ -1322,7 +1361,7 @@ export default function Wizard({
               Visible only on step 1 (primary_contact). Drives the analyze
               + poll flow; non-blocking so the client can continue
               filling the form below in parallel. */}
-          {currentStep?.key === 'primary_contact' && (
+          {currentStep?.key === 'primary_contact' && !editMode && (
             <AnalyzePanel
               state={analyzeState}
               error={analyzeError}
@@ -1450,7 +1489,7 @@ export default function Wizard({
                 {isSaving ? (
                   'Submitting...'
                 ) : canSubmit ? (
-                  'Submit'
+                  editMode ? 'Submit changes' : 'Submit'
                 ) : (
                   <>
                     <span className="sm:hidden">Complete</span>

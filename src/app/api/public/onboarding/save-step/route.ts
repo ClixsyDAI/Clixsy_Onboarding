@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSessionByToken, upsertAnswer, updateSessionStep, recordAuditEvent } from '@/lib/supabase/server';
-import { validateStepDataForVersion } from '@/lib/onboarding/flow-version';
+import { getSessionByToken, upsertAnswer, upsertDraft, updateSessionStep, recordAuditEvent } from '@/lib/supabase/server';
+import { validateStepDataForVersion, getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { normaliseSeoTargetingAnswers } from '@/lib/onboarding/gbp-normalise';
 
@@ -44,12 +44,23 @@ export async function POST(request: NextRequest) {
     }
     const isAmBypass = access.isAmBypass;
 
-    // Check if session is already submitted
-    if (session.status === 'submitted') {
+    // A submitted v2 session can still be edited: its edits are held as
+    // drafts (onboarding_answer_drafts) until the client resubmits, so the
+    // Workbook never sees half-finished changes. v1 sessions stay closed.
+    const isEditAfterSubmit = session.status === 'submitted';
+    if (isEditAfterSubmit && session.flow_version !== 'v2') {
       return NextResponse.json(
         { error: 'Session has already been submitted' },
         { status: 400 }
       );
+    }
+    if (isEditAfterSubmit) {
+      const editableKeys = getStepsForVersion(session.flow_version)
+        .filter((step) => !step.isReviewStep)
+        .map((step) => step.key);
+      if (!editableKeys.includes(stepKey)) {
+        return NextResponse.json({ error: 'Unknown step' }, { status: 400 });
+      }
     }
 
     // Phase 2 / Fix C: normalise the seo_targeting GBP repeater before
@@ -71,6 +82,22 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
+    }
+
+    if (isEditAfterSubmit) {
+      // Never onboarding_answers, status or current_step.
+      const savedDraft = await upsertDraft(session.id, stepKey, effectiveAnswers);
+      if (!savedDraft) {
+        return NextResponse.json(
+          { error: 'Failed to save answers' },
+          { status: 500 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        currentStep: session.current_step,
+        lastSavedAt: new Date().toISOString(),
+      });
     }
 
     // Upsert the answer
