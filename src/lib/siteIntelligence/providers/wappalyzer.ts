@@ -17,6 +17,7 @@ export class WappalyzerProvider implements SiteIntelligenceProvider {
       `https://api.wappalyzer.com/v2/lookup/?urls=${encodedUrl}`,
       {
         headers: { 'x-api-key': key },
+        signal: AbortSignal.timeout(20_000),
       }
     );
 

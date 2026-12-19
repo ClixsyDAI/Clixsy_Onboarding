@@ -25,7 +25,10 @@ export class PageSpeedProvider implements SiteIntelligenceProvider {
     const encoded = encodeURIComponent(websiteUrl);
 
     const res = await fetch(
-      `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encoded}&key=${encodeURIComponent(key)}&category=performance&category=accessibility&category=seo&category=best-practices&strategy=mobile`
+      `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encoded}&key=${encodeURIComponent(key)}&category=performance&category=accessibility&category=seo&category=best-practices&strategy=mobile`,
+      // A mobile Lighthouse run is the slowest call in a scan (usually 15-40 s).
+      // Bounded so a stalled run cannot hold the scan past the wizard's 90 s window.
+      { signal: AbortSignal.timeout(45_000) },
     );
 
     if (!res.ok) {
