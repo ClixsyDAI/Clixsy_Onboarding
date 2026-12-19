@@ -13,7 +13,7 @@ import {
   stripHtmlTags,
 } from '../extraction-sanitisers';
 import { parse as parseHtml } from 'node-html-parser';
-import { ScanError, classifyFetchFailure, classifyFirecrawlHttp } from '../scan-errors';
+import { ScanError, classifyFetchFailure, classifyFirecrawlFailureBody, classifyFirecrawlHttp } from '../scan-errors';
 
 /**
  * Pull the first sensible `<h1>` text out of an HTML document.
@@ -81,8 +81,8 @@ function extractDomain(url: string): string {
 /**
  * Time limits, chosen so a whole scan ends well inside the wizard's 90 s
  * window (Wizard.tsx ANALYZE_TIMEOUT_MS). The map and the homepage scrape run
- * side by side, so the worst case is DNS check (3 s) + the 50 s homepage
- * abort + one 15 s round of priority pages = about 68 s. TOTAL_MS caps the
+ * side by side, so the worst case is DNS check (8 s) + the 50 s homepage
+ * abort + one 15 s round of priority pages = about 73 s. TOTAL_MS caps the
  * provider as a whole whatever the individual limits add up to.
  *   - map: only picks fallback pages; 8 s on Firecrawl's side, 10 s abort.
  *   - homepage scrape: markdown + HTML + screenshot + the JSON extraction, the
@@ -388,7 +388,7 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
       console.log(`[Firecrawl] /scrape homepage success=${scrapeResult.success}`);
 
       if (scrapeResult.success === false) {
-        throw new ScanError('scanner_unavailable', 'Firecrawl POST /v2/scrape -> HTTP 200 with success=false', host);
+        throw classifyFirecrawlFailureBody('POST /v2/scrape', scrapeResult, host);
       }
 
       if (scrapeResult.data) {
@@ -574,7 +574,7 @@ cms_platform per the schema.`,
               type: 'array',
               items: { type: 'string' },
               description:
-                'The 3-8 main services the business offers — or, for an online store, its main product categories. Each entry a 1-5 word noun phrase (e.g. "Personal Injury Law", "4x4 Suspension Kits"). Never prices, percentages, promo text, or stock labels.',
+                'The main services the business offers, at most 8 and only those the page states — or, for an online store, its main product categories. Each entry a 1-5 word noun phrase (e.g. "Personal Injury Law", "4x4 Suspension Kits"). Never prices, percentages, promo text, or stock labels.',
             },
             secondary_services: {
               type: 'array',
