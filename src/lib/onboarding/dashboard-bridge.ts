@@ -32,6 +32,7 @@ import {
   UPSTREAM_HTTP_FAILURE_TAG,
   type OnboardingSession,
 } from "@/lib/supabase/server";
+import { isTestWorkbookId } from "@/lib/onboarding/test-clients";
 
 const BRIDGE_ROUTE = "after(POST /api/public/onboarding/submit) → dashboard-bridge";
 
@@ -134,6 +135,20 @@ export async function fireDashboardClientBridge(
       client?.workbook_id !== null && client?.workbook_id !== undefined
         ? String(client.workbook_id)
         : null;
+
+    if (isTestWorkbookId(workbookId)) {
+      await recordAuditEvent(
+        session.id,
+        "dashboard_sync_skipped_test",
+        { workbookId },
+        {
+          clientId: session.client_id,
+          route: BRIDGE_ROUTE,
+          succeeded: "the test session is intact; the Workbook was deliberately not called",
+        },
+      );
+      return;
+    }
 
     if (!workbookId) {
       // No id to key on yet — do not fabricate. Deferred, re-runnable.
