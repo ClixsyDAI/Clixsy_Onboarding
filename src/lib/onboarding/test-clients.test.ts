@@ -25,6 +25,7 @@ const SI_ID = "5e5e5e5e-0000-4000-8000-000000000003";
 type Call = { method: string; url: string; body: string };
 let calls: Call[] = [];
 let tables: Record<string, unknown[]> = {};
+let failReadTable = "";
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -38,6 +39,7 @@ function installStub() {
     calls.push({ method, url, body: typeof init?.body === "string" ? init.body : "" });
     const table = /\/rest\/v1\/([a-z_]+)/.exec(url)?.[1] ?? "";
     if (method === "POST") return json([], 201);
+    if (method === "GET" && table === failReadTable) return json({ message: "stubbed read failure", code: "XX000" }, 500);
     const sharedWithRealClient = decodeURIComponent(url).includes("client_id=not.in");
     const rows = sharedWithRealClient ? [] : (tables[table] ?? []);
     const wantsObject = new Headers(init?.headers).get("accept")?.includes("pgrst.object");
@@ -129,6 +131,18 @@ async function main() {
       const audits = calls.filter((c) => c.method === "POST" && c.url.includes("onboarding_audit_events"));
       assert(audits.length === 1 && audits[0].body.includes("sheet_export_skipped_test"), "records sheet_export_skipped_test");
       assert(calls.every((c) => c.method === "GET" || c.url.includes("onboarding_audit_events")), "only reads plus the one audit write");
+    }
+    {
+      installStub();
+      failReadTable = "clients";
+      tables = { clients: [{ client_name: "TEST onboarding", workbook_id: "test-0123456789abcdef", website_url: null }] };
+      const { exportSubmissionToSheet } = await import("./sheet-export");
+      await quiet(() => exportSubmissionToSheet(session));
+      failReadTable = "";
+      assert(!calls.some((c) => c.url.includes("pm_tracker_pushes")), "client lookup error: no pm_tracker_pushes request");
+      assert(!calls.some((c) => c.url.includes("googleapis.com")), "client lookup error: no Google request");
+      const audits = calls.filter((c) => c.method === "POST" && c.url.includes("onboarding_audit_events"));
+      assert(audits.length === 1 && audits[0].body.includes("sheet_export_failed") && audits[0].body.includes("client_lookup"), "client lookup error: records sheet_export_failed at client_lookup");
     }
 
     section("4. refire-bridge refuses a test session with 409 test_session.");
