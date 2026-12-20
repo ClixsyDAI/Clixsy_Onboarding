@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import Link from 'next/link';
 import AccessChecklistStep from './AccessChecklistStep';
 
@@ -49,12 +49,12 @@ export default function PostSubmitAccessView({
 
   const backHref = `/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}` : ''}`;
 
-  const handleChange = (name: string, value: unknown) => {
-    setValues((prev) => ({ ...prev, [name]: value }));
-    setSaved(false);
-  };
+  // Saves run one after another, each sending the newest values, so a quick
+  // second change can never be overwritten by an older request finishing late.
+  const latest = useRef<Record<string, unknown>>(values);
+  const queue = useRef<Promise<void>>(Promise.resolve());
 
-  const handleSave = async () => {
+  const save = async () => {
     setSaving(true);
     setError(null);
     try {
@@ -64,7 +64,7 @@ export default function PostSubmitAccessView({
           'Content-Type': 'application/json',
           ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
         },
-        body: JSON.stringify({ token, answers: values }),
+        body: JSON.stringify({ token, answers: latest.current }),
       });
       if (resp.ok) {
         setSaved(true);
@@ -77,6 +77,18 @@ export default function PostSubmitAccessView({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = () => {
+    queue.current = queue.current.then(save);
+    return queue.current;
+  };
+
+  const handleChange = (name: string, value: unknown) => {
+    latest.current = { ...latest.current, [name]: value };
+    setValues(latest.current);
+    setSaved(false);
+    void handleSave();
   };
 
   return (

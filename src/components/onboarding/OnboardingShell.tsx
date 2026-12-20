@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import PinEntry from './PinEntry';
 import Wizard from './Wizard';
 import PostSubmitAccessView from './PostSubmitAccessView';
@@ -167,6 +167,16 @@ export default function OnboardingShell({
   useEffect(() => {
     void fetchSession();
   }, [fetchSession]);
+
+  // The payload loaded before a first submission still says in_progress. When
+  // the URL moves to another view (thank-you -> ?view=access), reload it so the
+  // view renders against the submitted session rather than the stale one.
+  const lastView = useRef(view);
+  useEffect(() => {
+    if (lastView.current === view) return;
+    lastView.current = view;
+    void fetchSession();
+  }, [view, fetchSession]);
 
   if (loading && !payload && !gate) {
     return (
