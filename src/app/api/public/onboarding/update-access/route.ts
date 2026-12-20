@@ -28,7 +28,7 @@ const ACCESS_FIELD_KEYS = [
 // Post-submit access edits per session per rolling hour. Fail-OPEN on a
 // counter read error: the write is cheap and self-correcting, so a transient
 // Supabase blip must never lock a client out of fixing their own access.
-const RATE_LIMIT_PER_HOUR = 10;
+const RATE_LIMIT_PER_HOUR = 30;
 
 export async function POST(request: NextRequest) {
   try {
@@ -114,6 +114,9 @@ export async function POST(request: NextRequest) {
       .maybeSingle();
     const existing = (existingRow?.answers as Record<string, unknown> | null) || {};
     const merged = { ...existing, ...filtered };
+    const changedFields = Object.keys(filtered).filter(
+      (key) => JSON.stringify(existing[key]) !== JSON.stringify(filtered[key]),
+    );
 
     const saved = await upsertAnswer(
       session.id,
@@ -155,11 +158,11 @@ export async function POST(request: NextRequest) {
     // rate-limit counter above. Suppressed under AM bypass. recordAuditEvent
     // never throws and logs its own failure — a lost row degrades the
     // workbook activity view and nothing else, so the save still succeeds.
-    if (!isAmBypass) {
+    if (!isAmBypass && changedFields.length > 0) {
       await recordAuditEvent(
         session.id,
         'client_post_submit',
-        { changedFields: Object.keys(filtered) },
+        { changedFields },
         {
           clientId: session.client_id,
           route: 'POST /api/public/onboarding/update-access',

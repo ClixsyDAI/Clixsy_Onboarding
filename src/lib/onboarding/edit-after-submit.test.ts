@@ -6,7 +6,7 @@
 // same rules as supabase/migrations/013_onboarding_versions.sql (the SQL itself
 // is exercised in a real Postgres engine when the migration is checked).
 
-const SECTIONS_EXPECTED = 9;
+const SECTIONS_EXPECTED = 10;
 let sectionsRun = 0;
 function section(title: string) {
   sectionsRun++;
@@ -497,11 +497,14 @@ async function main() {
       assert(answerOf("access_checklist").ga_access_status === "done" && !("injected" in answerOf("access_checklist")), "the allowlist still holds");
       const v2 = db.onboarding_versions.find((v) => v.version === 2);
       assert(v2?.kind === "access_update" && ((v2.changed_fields as { path: string }[])[0]?.path === "access_checklist.ga_access_status"), "the version is marked as an access update with the changed field");
+      const accessAudit = db.onboarding_audit_events.find((e) => e.event_type === "client_post_submit");
+      assert(JSON.stringify((accessAudit?.payload as { changedFields?: string[] } | undefined)?.changedFields) === JSON.stringify(["ga_access_status"]), "the audit event lists only the field that changed");
 
       installStub();
       seed();
       const unchanged = await updateAccess(post("/api/public/onboarding/update-access", { token: TOKEN, answers: { ga_access_status: "later" } }));
       assert(unchanged.status === 200 && db.onboarding_versions.length === 1, "an access save that changes nothing adds no version");
+      assert(!db.onboarding_audit_events.some((e) => e.event_type === "client_post_submit"), "and writes no client_post_submit audit event");
 
       installStub();
       seed();
@@ -571,6 +574,17 @@ async function main() {
       assert(wizard(false).includes("Thanks") || wizard(false).includes("onboarding details"), "without edit mode a submitted session still shows the thank-you page");
       const wizardSrc = (await import("node:fs")).readFileSync(new URL("../../components/onboarding/Wizard.tsx", import.meta.url), "utf8");
       assert(wizardSrc.includes("editMode ? 'Submit changes' : 'Submit'") && wizardSrc.includes("/api/public/onboarding/resubmit"), "the last step's button reads 'Submit changes' and calls resubmit");
+    }
+
+    section("10. the access page saves each change as it is made, and a view change reloads the session.");
+    {
+      const fs = await import("node:fs");
+      const view = fs.readFileSync(new URL("../../components/onboarding/PostSubmitAccessView.tsx", import.meta.url), "utf8");
+      const change = view.slice(view.indexOf("const handleChange"), view.indexOf("return (", view.indexOf("const handleChange")));
+      assert(/void handleSave\(\)/.test(change), "changing a status calls the save");
+      assert(view.includes("answers: latest.current") && view.includes("queue.current.then(save)"), "saves are sent in order with the newest values");
+      const shell = fs.readFileSync(new URL("../../components/onboarding/OnboardingShell.tsx", import.meta.url), "utf8");
+      assert(/lastView\.current === view\) return;[\s\S]{0,80}void fetchSession\(\)/.test(shell), "a change of ?view reloads the session payload");
     }
 
     console.log = origLog;
