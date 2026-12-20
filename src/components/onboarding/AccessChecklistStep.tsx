@@ -8,7 +8,14 @@ interface AccessChecklistStepProps {
   values: Record<string, unknown>;
   errors: Record<string, string>;
   onChange: (name: string, value: unknown) => void;
+  /** True on the post-submit "Update account access" page. */
+  afterSubmission?: boolean;
 }
+
+export const ACCESS_FOOTNOTE = {
+  inForm: 'You can come back and update these statuses at any time before submitting.',
+  afterSubmission: 'You can come back to this page and update these statuses whenever they change.',
+};
 
 // Exported (Sprint 2 / #3): the WelcomeAccessWizard's status dropdowns
 // must mirror these values exactly — same const, no drift possible.
@@ -80,7 +87,7 @@ const CHECKLIST_ROWS: {
   });
 })();
 
-export default function AccessChecklistStep({ values, errors, onChange }: AccessChecklistStepProps) {
+export default function AccessChecklistStep({ values, errors, onChange, afterSubmission = false }: AccessChecklistStepProps) {
   const [expandedVideo, setExpandedVideo] = useState<string | null>(null);
 
   return (
@@ -241,7 +248,7 @@ export default function AccessChecklistStep({ values, errors, onChange }: Access
       </div>
 
       <p className="text-xs text-[var(--faint)] text-center">
-        You can come back and update these statuses at any time before submitting.
+        {afterSubmission ? ACCESS_FOOTNOTE.afterSubmission : ACCESS_FOOTNOTE.inForm}
       </p>
     </div>
   );

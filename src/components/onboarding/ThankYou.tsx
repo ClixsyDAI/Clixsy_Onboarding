@@ -23,8 +23,10 @@ interface ThankYouProps {
    */
   amToken?: string | null;
   isAmBypass?: boolean;
-  /** v2 sessions get the post-submit "Update account access" entry. */
+  /** v2 sessions get the post-submit "Update account access" and "Edit your answers" entries. */
   flowVersion?: 'v1' | 'v2';
+  /** True right after the client resubmitted edits to an already-submitted form. */
+  changesReceived?: boolean;
 }
 
 /**
@@ -52,7 +54,7 @@ interface ThankYouProps {
  * we avoid an external redirect because there's no guaranteed
  * brand-home URL for every deployment.
  */
-export default function ThankYou({ companyName, accountManagerName, token, amToken = null, isAmBypass = false, flowVersion }: ThankYouProps) {
+export default function ThankYou({ companyName, accountManagerName, token, amToken = null, isAmBypass = false, flowVersion, changesReceived = false }: ThankYouProps) {
   const [hoveredStar, setHoveredStar] = useState(0);
   const [selectedRating, setSelectedRating] = useState<number>(0);
   const [submittingRating, setSubmittingRating] = useState(false);
@@ -63,7 +65,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
   // Confetti fires once on mount. canvas-confetti spawns its own canvas
   // sized to the viewport, so we don't need to manage one ourselves.
   useEffect(() => {
-    if (confettiFiredRef.current) return;
+    if (confettiFiredRef.current || changesReceived) return;
     confettiFiredRef.current = true;
     const fire = (originX: number) =>
       confetti({
@@ -90,7 +92,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
       });
     }, 220);
     return () => clearTimeout(t);
-  }, []);
+  }, [changesReceived]);
 
   const persistRating = useCallback(
     async (rating: number) => {
@@ -173,6 +175,15 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
                 </svg>
               </div>
 
+              {changesReceived && (
+                <p
+                  className="mb-6 p-4 bg-[var(--green-soft)] border border-[var(--green)]/30 rounded-lg text-[var(--green)] font-medium"
+                  role="status"
+                >
+                  Your changes were received. Your account manager can see your updated answers.
+                </p>
+              )}
+
               {/* S12.2 — new copy with company + AM interpolation. */}
               <h1
                 className="text-2xl font-extrabold text-[var(--text)] mb-3"
@@ -253,6 +264,16 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
                 >
                   Update account access
                 </Link>
+              )}
+              {flowVersion === 'v2' && (
+                // A full page load, not a client-side Link: the wizard has to
+                // fetch the saved answers fresh, including any just resubmitted.
+                <a
+                  href={`/onboarding/${encodeURIComponent(token)}?view=edit${amToken ? `&am=${encodeURIComponent(amToken)}` : ''}`}
+                  className="block w-full mt-3 py-3 text-center border border-[var(--border2)] text-[var(--text)] rounded-lg font-semibold hover:bg-[var(--card2)] transition-colors"
+                >
+                  Edit your answers
+                </a>
               )}
             </>
           )}

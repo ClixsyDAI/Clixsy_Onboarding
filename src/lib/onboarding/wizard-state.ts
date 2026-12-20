@@ -35,3 +35,20 @@ export function clampInitialStep(
   if (i >= totalSteps) return totalSteps - 1;
   return i;
 }
+
+/**
+ * The answers an edit-after-submit session opens with: each step's pending
+ * draft (a client's unsent edit) replaces that step's saved answers whole,
+ * because a draft is the full set of that step's answers as the client left
+ * them. A step with a draft but no saved row opens as not yet completed.
+ */
+export function mergeDraftsOverAnswers(
+  answers: Record<string, { answers: Record<string, unknown>; completed: boolean }>,
+  drafts: Record<string, Record<string, unknown>>,
+): Record<string, { answers: Record<string, unknown>; completed: boolean }> {
+  const merged = { ...answers };
+  for (const [stepKey, draft] of Object.entries(drafts)) {
+    merged[stepKey] = { answers: draft, completed: answers[stepKey]?.completed ?? false };
+  }
+  return merged;
+}

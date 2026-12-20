@@ -4,8 +4,10 @@ import {
   upsertAnswer,
   recordAuditEvent,
   createServiceRoleClient,
+  upsertDraft,
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
+import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 
 // The nine v2 access_checklist fields (steps-v2.ts STEP 9). These are the
 // ONLY keys a post-submit client update may write; every other key in the
@@ -123,6 +125,31 @@ export async function POST(request: NextRequest) {
     if (!saved) {
       return NextResponse.json({ error: 'Failed to save access' }, { status: 500 });
     }
+
+    // An unsent edit of this step (edit-after-submit draft) would overwrite
+    // these values when the client resubmits, so carry them into it.
+    const { data: draftRow } = await supabase
+      .from('onboarding_answer_drafts')
+      .select('answers')
+      .eq('session_id', session.id)
+      .eq('step_key', 'access_checklist')
+      .maybeSingle();
+    if (draftRow) {
+      await upsertDraft(
+        session.id,
+        'access_checklist',
+        { ...((draftRow.answers as Record<string, unknown> | null) || {}), ...filtered },
+      );
+    }
+
+    // Version history (migration 013): an access update is a version when it
+    // changed something. Total; never fails this save.
+    await recordOnboardingVersion({
+      session,
+      kind: 'access_update',
+      isAmBypass,
+      route: 'POST /api/public/onboarding/update-access',
+    });
 
     // Audit the post-submit edit. event_type 'client_post_submit' is also the
     // rate-limit counter above. Suppressed under AM bypass. recordAuditEvent

@@ -111,6 +111,7 @@ export async function purgeTestClients(db: Db, workbookId?: string): Promise<Pur
     ["onboarding_open_events", "session_id", sessionIds],
     ["onboarding_field_edits", "session_id", sessionIds],
     ["onboarding_reminders", "session_id", sessionIds],
+    ["onboarding_answer_drafts", "session_id", sessionIds],
     ["onboarding_answers", "session_id", sessionIds],
     ["client_brief_versions", "client_id", clientIds],
     ["onboarding_sessions", "id", sessionIds],
@@ -126,6 +127,14 @@ export async function purgeTestClients(db: Db, workbookId?: string): Promise<Pur
   const { data: pmRows, error: pmError } = await pm.select();
   if (pmError) return { ok: false, status: 500, error: `pm_tracker_pushes: ${pmError.message}` };
   counts.pm_tracker_pushes = (pmRows ?? []).length;
+
+  // Version history is append-only; only rows flagged is_test can be deleted.
+  let versions = db.from("onboarding_versions").delete().eq("is_test", true);
+  versions =
+    workbookId === undefined ? versions.like("workbook_id", LIKE_PATTERN) : versions.eq("workbook_id", workbookId);
+  const { data: versionRows, error: versionError } = await versions.select();
+  if (versionError) return { ok: false, status: 500, error: `onboarding_versions: ${versionError.message}` };
+  counts.onboarding_versions = (versionRows ?? []).length;
 
   const failure = await del("clients", "id", clientIds);
   if (failure) return { ok: false, status: 500, error: failure };

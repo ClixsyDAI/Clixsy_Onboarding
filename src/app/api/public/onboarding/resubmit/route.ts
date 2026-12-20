@@ -1,0 +1,213 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  getSessionByToken,
+  getSessionAnswers,
+  getSessionDrafts,
+  upsertAnswer,
+  deleteDrafts,
+  recordAuditEvent,
+  createServiceRoleClient,
+} from '@/lib/supabase/server';
+import { validateStepDataForVersion } from '@/lib/onboarding/flow-version';
+import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
+import { diffAnswers, type AnswerSet } from '@/lib/onboarding/answer-diff';
+import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
+import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
+import type { VerticalId } from '@/lib/onboarding/steps';
+
+const ROUTE = 'POST /api/public/onboarding/resubmit';
+
+// The answers that name the client in the roster. The vertical is not here:
+// it is a column on the session and client rows, not an answer the form
+// edits, so a resubmission cannot change it.
+const IDENTITY_FIELDS: { field: string; path: string }[] = [
+  { field: 'business_name', path: 'business_overview.business_name' },
+  { field: 'website_url', path: 'primary_contact.website_url' },
+];
+
+const text = (v: unknown) => (typeof v === 'string' ? v.trim() : v == null ? '' : JSON.stringify(v));
+
+/**
+ * Resubmit a submitted v2 onboarding form after the client edited it.
+ *
+ * Copies the held drafts into onboarding_answers, clears them and records a
+ * new version. It is deliberately NOT a second submission: it does not touch
+ * status, submitted_at or current_step, and it never calls the dashboard
+ * bridge or the sheet export, so it creates no client, J-number, Register or
+ * New Enquiries write, no client_created emission, no auto-push and nothing in
+ * ClickUp or Basecamp. A change to the business name or website is logged for
+ * an account manager to review in admin_activity_log; the roster is not
+ * changed here.
+ */
+export async function POST(request: NextRequest) {
+  try {
+    const body = await request.json();
+    const { token } = body;
+
+    if (!token) {
+      return NextResponse.json({ error: 'Token is required' }, { status: 400 });
+    }
+
+    const session = await getSessionByToken(token);
+    if (!session) {
+      return NextResponse.json({ error: 'Session not found' }, { status: 404 });
+    }
+
+    const access = await resolveSessionAccess(session, request);
+    if (access.kind === 'locked') {
+      return NextResponse.json(
+        { error: 'Session is locked. Contact your Clixsy account manager.' },
+        { status: access.lock === 'permanent' ? 423 : 429 },
+      );
+    }
+    if (access.kind === 'needs_pin') {
+      return NextResponse.json({ error: 'PIN verification required' }, { status: 401 });
+    }
+    const isAmBypass = access.isAmBypass;
+
+    if (session.status !== 'submitted') {
+      return NextResponse.json({ error: 'Session has not been submitted yet' }, { status: 400 });
+    }
+    if (session.flow_version !== 'v2') {
+      return NextResponse.json({ error: 'This form cannot be edited after submission' }, { status: 400 });
+    }
+
+    const rawVertical = (session as unknown as { vertical?: string | null }).vertical;
+    const vertical: VerticalId =
+      rawVertical === 'home_services' ? 'home_services' : rawVertical === 'other' ? 'other' : 'law_firm';
+
+    const [rows, drafts] = await Promise.all([getSessionAnswers(session.id), getSessionDrafts(session.id)]);
+
+    for (const draft of drafts) {
+      const validation = validateStepDataForVersion('v2', draft.step_key, draft.answers, vertical);
+      if (!validation.success) {
+        return NextResponse.json(
+          {
+            error: 'Validation failed',
+            stepKey: draft.step_key,
+            validationErrors: validation.errors,
+          },
+          { status: 400 },
+        );
+      }
+    }
+
+    const completedSteps = new Set(rows.filter((r) => r.completed).map((r) => r.step_key));
+    drafts.forEach((d) => completedSteps.add(d.step_key));
+    const missingSteps = ['primary_contact', 'submit'].filter((step) => !completedSteps.has(step));
+    if (missingSteps.length > 0) {
+      return NextResponse.json({ error: 'Required steps not completed', missingSteps }, { status: 400 });
+    }
+
+    const before: AnswerSet = {};
+    rows.forEach((r) => {
+      before[r.step_key] = r.answers;
+    });
+    const after: AnswerSet = { ...before };
+    drafts.forEach((d) => {
+      after[d.step_key] = d.answers;
+    });
+
+    for (const draft of drafts) {
+      const saved = await upsertAnswer(session.id, draft.step_key, draft.answers, true, 'onboarding_submit');
+      if (!saved) {
+        return NextResponse.json({ error: 'Failed to save your changes' }, { status: 500 });
+      }
+    }
+    const draftsCleared = await deleteDrafts(
+      session.id,
+      drafts.map((d) => d.step_key),
+    );
+
+    const version = await recordOnboardingVersion({
+      session,
+      kind: 'submission',
+      isAmBypass,
+      route: ROUTE,
+    });
+
+    const changes = diffAnswers(before, after);
+    await recordAuditEvent(
+      session.id,
+      'session_resubmitted',
+      {
+        version,
+        viaAmBypass: isAmBypass,
+        changedFields: changes.map((c) => c.path),
+        ...(draftsCleared ? {} : { draftsNotCleared: true }),
+      },
+      {
+        clientId: session.client_id,
+        route: ROUTE,
+        succeeded: 'the changes were copied into the answers and the drafts cleared; only the audit row was lost',
+      },
+    );
+
+    const identityChanges = changes.filter(
+      (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
+    );
+    if (identityChanges.length > 0) {
+      await logIdentityChange(session, version, identityChanges);
+    }
+
+    return NextResponse.json({
+      success: true,
+      version,
+      changedFields: changes.map((c) => c.path),
+      message: 'Thank you! Your changes have been received.',
+    });
+  } catch (error) {
+    console.error('Error resubmitting session:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
+}
+
+// One admin_activity_log row so an account manager can review the change.
+// Written like the Workbook's own machine paths (no actor). Never fails the
+// resubmission: the answers are already saved.
+async function logIdentityChange(
+  session: { id: string; client_id: string },
+  version: number | null,
+  identityChanges: { path: string; before: unknown; after: unknown }[],
+): Promise<void> {
+  try {
+    const supabase = createServiceRoleClient();
+    const { data: client } = await supabase
+      .from('clients')
+      .select('workbook_id, client_name')
+      .eq('id', session.client_id)
+      .maybeSingle();
+    const workbookId = (client?.workbook_id as string | null | undefined) ?? null;
+    const { error } = await supabase.from('admin_activity_log').insert({
+      actor_email: null,
+      actor_role: null,
+      action: 'onboarding.resubmit_identity_change',
+      target_type: 'client',
+      target_workbook_id: workbookId,
+      target_name: (client?.client_name as string | null | undefined) ?? null,
+      result: 'ok',
+      correlation_id: null,
+      ip_address: null,
+      detail: {
+        actor: 'onboarding_resubmit',
+        session_id: session.id,
+        version,
+        test: isTestWorkbookId(workbookId),
+        note: 'The client changed this after submitting. The roster has not been changed; review it.',
+        changes: identityChanges.map((c) => ({
+          field: IDENTITY_FIELDS.find((f) => f.path === c.path)?.field ?? c.path,
+          path: c.path,
+          before: c.before,
+          after: c.after,
+        })),
+      },
+    });
+    if (error) throw new Error(error.message);
+  } catch (err) {
+    console.error(
+      `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log session_id=${session.id} message=${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}

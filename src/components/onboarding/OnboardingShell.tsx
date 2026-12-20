@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import PinEntry from './PinEntry';
 import Wizard from './Wizard';
 import PostSubmitAccessView from './PostSubmitAccessView';
+import { mergeDraftsOverAnswers } from '@/lib/onboarding/wizard-state';
 
 /**
  * Client-side shell for /onboarding/[token]. Handles the three states
@@ -50,6 +51,8 @@ interface SessionPayload {
   };
   client: { name: string; contactName: string };
   answers: Record<string, { answers: Record<string, unknown>; completed: boolean }>;
+  /** Unsent edits to a submitted form, by step. Only on a submitted session. */
+  drafts?: Record<string, Record<string, unknown>>;
   siteIntelligence: SiteIntelligence | null;
   /** Auto-prefill resume: a linked scan that's in-flight or failed at
    *  load time. Lets the wizard resume polling / show retry instead of
@@ -84,7 +87,8 @@ export default function OnboardingShell({
   amToken?: string | null;
   /**
    * Step 3: the `view` query param. When 'access' on a submitted session,
-   * render the post-submit access-update view instead of the wizard.
+   * render the post-submit access-update view instead of the wizard. When
+   * 'edit' on a submitted v2 session, reopen the wizard for editing.
    */
   view?: string | null;
 }) {
@@ -281,11 +285,20 @@ export default function OnboardingShell({
         />
       );
     }
+    // Edit after submission: the wizard reopens at step 1 with every step
+    // reachable, the saved answers and any unsent drafts on top. Edits go to
+    // drafts and reach the Workbook only on "Submit changes".
+    const editing =
+      payload.session.status === 'submitted' &&
+      payload.session.flowVersion === 'v2' &&
+      view === 'edit';
     return (
       <Wizard
+        key={editing ? 'edit' : 'main'}
+        editMode={editing}
         token={token}
-        initialStep={payload.session.currentStep}
-        initialAnswers={payload.answers}
+        initialStep={editing ? 0 : payload.session.currentStep}
+        initialAnswers={editing ? mergeDraftsOverAnswers(payload.answers, payload.drafts ?? {}) : payload.answers}
         sessionStatus={payload.session.status}
         flowVersion={payload.session.flowVersion}
         clientName={payload.client.name}
@@ -296,8 +309,8 @@ export default function OnboardingShell({
         isAmBypass={payload.session.isAmBypass ?? false}
         amToken={amToken}
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        siteIntelligence={payload.siteIntelligence as any}
-        pendingSiteIntelligence={payload.siteIntelligencePending ?? null}
+        siteIntelligence={editing ? null : (payload.siteIntelligence as any)}
+        pendingSiteIntelligence={editing ? null : (payload.siteIntelligencePending ?? null)}
       />
     );
   }

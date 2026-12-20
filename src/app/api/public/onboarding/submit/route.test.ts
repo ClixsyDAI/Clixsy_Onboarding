@@ -121,6 +121,34 @@ async function run() {
   // TEST_MODE shim resolves to true at module load.
   const { POST } = (await import('./route')) as { POST: PostFn };
 
+  // The version-history call (record_onboarding_version) goes through the
+  // real Supabase client, so stub fetch: record each rpc body, answer it
+  // with a version number or a 500, and record any audit rows it writes.
+  const rpcCalls: Array<Record<string, unknown>> = [];
+  const auditPosts: string[] = [];
+  let rpcFails = false;
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url.includes('/rpc/record_onboarding_version')) {
+      rpcCalls.push(JSON.parse(String(init?.body)));
+      return rpcFails ? jsonResponse({ message: 'function does not exist', code: '42883' }, 404) : jsonResponse(1);
+    }
+    if (url.includes('onboarding_audit_events')) auditPosts.push(String(init?.body));
+    return jsonResponse([], 201);
+  }) as typeof fetch;
+  const quietErrors = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      return await fn();
+    } finally {
+      console.error = original;
+    }
+  };
+
   // -----------------------------------------------------------------
   // Test 1 — happy path: submit + primary_contact both completed → 200
   // -----------------------------------------------------------------
@@ -188,6 +216,78 @@ async function run() {
       `missingSteps does NOT include 'submit' — self-heal worked (got ${JSON.stringify(missing)})`
     );
   }
+
+  // -----------------------------------------------------------------
+  // Test 4 — a successful submit records version 1 through the function
+  // -----------------------------------------------------------------
+  console.log('\n--- Test 4: submit calls record_onboarding_version (submission, client) ---');
+  {
+    rpcCalls.length = 0;
+    const session = buildSession({ id: 'sess-version', token: 'token-version' });
+    seedState(session, [
+      buildAnswer(session.id, 'primary_contact', true),
+      buildAnswer(session.id, 'submit', true),
+    ]);
+    const res = await POST(makeRequest(session.token));
+    assert(res.status === 200, `status === 200 (got ${res.status})`);
+    assert(rpcCalls.length === 1, `one version call (got ${rpcCalls.length})`);
+    assert(
+      rpcCalls[0]?.p_session_id === 'sess-version' &&
+        rpcCalls[0]?.p_kind === 'submission' &&
+        rpcCalls[0]?.p_actor_type === 'client',
+      `called with the session, kind submission, actor_type client (got ${JSON.stringify(rpcCalls[0])})`
+    );
+    assert(
+      globalThis.__ONBOARDING_SUBMIT_TEST_STATE__!.sessions['token-version'].status === 'submitted',
+      'the session is submitted'
+    );
+  }
+
+  // -----------------------------------------------------------------
+  // Test 5 — a failing version write never fails the submission
+  // -----------------------------------------------------------------
+  console.log('\n--- Test 5: version write fails → submit still 200, failure audited ---');
+  {
+    rpcCalls.length = 0;
+    auditPosts.length = 0;
+    rpcFails = true;
+    const session = buildSession({ id: 'sess-version-fail', token: 'token-version-fail' });
+    seedState(session, [
+      buildAnswer(session.id, 'primary_contact', true),
+      buildAnswer(session.id, 'submit', true),
+    ]);
+    const res = await quietErrors(() => POST(makeRequest(session.token)));
+    const body = await readJson(res);
+    rpcFails = false;
+    assert(res.status === 200 && body.success === true, `still 200 and success (got ${res.status} ${JSON.stringify(body)})`);
+    assert(rpcCalls.length === 1, 'the version call was attempted');
+    assert(
+      auditPosts.some((b) => b.includes('version_write_failed')),
+      'the failure is written to the audit events'
+    );
+    assert(
+      globalThis.__ONBOARDING_SUBMIT_TEST_STATE__!.sessions['token-version-fail'].status === 'submitted',
+      'the session is still submitted'
+    );
+  }
+
+  // -----------------------------------------------------------------
+  // Test 6 — no version is recorded for a submit that is refused
+  // -----------------------------------------------------------------
+  console.log('\n--- Test 6: a refused submit records no version ---');
+  {
+    rpcCalls.length = 0;
+    const session = buildSession({ id: 'sess-gap-2', token: 'token-gap-2' });
+    seedState(session, [
+      buildAnswer(session.id, 'primary_contact', false),
+      buildAnswer(session.id, 'submit', true),
+    ]);
+    const res = await POST(makeRequest(session.token));
+    assert(res.status === 400, `status === 400 (got ${res.status})`);
+    assert(rpcCalls.length === 0, 'no version call');
+  }
+
+  globalThis.fetch = realFetch;
 
   console.log('\n=========================================');
   console.log(`  ${passed} passed, ${failed} failed`);

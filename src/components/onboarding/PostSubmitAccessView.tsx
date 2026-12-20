@@ -109,7 +109,7 @@ export default function PostSubmitAccessView({
 
         {flowVersion === 'v2' ? (
           <>
-            <AccessChecklistStep values={values} errors={{}} onChange={handleChange} />
+            <AccessChecklistStep values={values} errors={{}} onChange={handleChange} afterSubmission />
 
             <div className="mt-8 flex flex-col sm:flex-row sm:items-center gap-3">
               <button

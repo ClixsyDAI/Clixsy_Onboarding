@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { after } from 'next/server';
-import { getSessionByToken, getSessionAnswers, getSignedLogoUrl, recordAuditEvent, recordOpenEvent, getClientById } from '@/lib/supabase/server';
+import { getSessionByToken, getSessionAnswers, getSessionDrafts, getSignedLogoUrl, recordAuditEvent, recordOpenEvent, getClientById } from '@/lib/supabase/server';
 import { getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { getSiteIntelligenceSnapshots } from '@/lib/supabase/server';
 import { getSiteIntelligence } from '@/lib/siteIntelligence/analyze';
@@ -205,6 +205,20 @@ export async function GET(request: NextRequest) {
       };
     });
 
+    // Edits a client made after submitting, held until they resubmit
+    // (migration 013). Only a submitted session can have any. A read failure
+    // degrades to "no drafts": the wizard then shows the saved answers.
+    const draftsByStep: Record<string, Record<string, unknown>> = {};
+    if (session.status === 'submitted') {
+      try {
+        for (const draft of await getSessionDrafts(session.id)) {
+          draftsByStep[draft.step_key] = draft.answers;
+        }
+      } catch (err) {
+        console.error('[session.GET] drafts read failed:', err instanceof Error ? err.message : err);
+      }
+    }
+
     const steps = getStepsForVersion(session.flow_version);
 
     // Stage 9: vertical defaults to 'law_firm' for ANY of: column missing
@@ -258,6 +272,7 @@ export async function GET(request: NextRequest) {
         contactName: client?.primary_contact_name || '',
       },
       answers: answersByStep,
+      drafts: draftsByStep,
       steps: steps.map(step => ({
         key: step.key,
         title: step.title,
