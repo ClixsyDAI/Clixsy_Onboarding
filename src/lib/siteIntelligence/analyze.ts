@@ -403,6 +403,7 @@ export async function runSiteAnalysis(
     // The scanner (Firecrawl) is the only provider that reads the page, so its
     // classified failure is the cause to report when the scan comes back empty.
     let scannerFailure: ScanError | undefined;
+    let pagespeedFailed = false;
 
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') {
@@ -410,6 +411,7 @@ export async function runSiteAnalysis(
       } else {
         errors.push(`${providers[i].name}: ${result.reason}`);
         console.error(`Provider ${providers[i].name} failed:`, result.reason);
+        if (providers[i].name === 'pagespeed') pagespeedFailed = true;
         if (providers[i].name === 'firecrawl') scannerFailure = toScanError(result.reason, normalised.host);
       }
     });
@@ -420,6 +422,7 @@ export async function runSiteAnalysis(
 
     // Merge results
     const merged = mergeProviderResults(successfulResults);
+    if (pagespeedFailed) merged.metrics = { ...merged.metrics, pagespeed_unavailable: true };
 
     // Bug #1 fix: a "completed" analysis must contain ACTUAL business
     // signals. The old test (successfulResults.length > 0) treated any

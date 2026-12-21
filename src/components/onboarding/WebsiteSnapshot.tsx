@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { realKeyPages } from '@/lib/siteIntelligence/key-pages';
 
 // S1.1: defensive cleanup of any markdown image / link / raw-URL noise in
 // the scraped business_summary BEFORE we render it. The pipeline now
@@ -223,11 +224,11 @@ export default function WebsiteSnapshot({ branding, insights, techStack, onDismi
           )}
 
           {/* Key Pages */}
-          {insights?.key_pages && insights.key_pages.length > 0 && (
+          {realKeyPages(insights?.key_pages).length > 0 && (
             <div>
               <h3 className="text-xs font-semibold text-[var(--muted)] uppercase mb-2">Key pages we reviewed</h3>
               <div className="space-y-1">
-                {insights.key_pages.slice(0, 5).map((page, i) => (
+                {realKeyPages(insights?.key_pages).slice(0, 5).map((page, i) => (
                   <a
                     key={i}
                     href={page.url}

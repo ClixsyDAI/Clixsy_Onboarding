@@ -134,9 +134,14 @@ const OVERRIDE_RULES: OverrideRule[] = [
     field_key: 'physical_address',
     generate: (insights) => {
       if (!insights.contact_public?.address) return null;
+      const count = insights.contact_public.addresses?.length ?? 0;
       return {
-        label_override: `We found this address on your website. Is it correct?`,
-        help_override: 'Edit if your address has changed or this isn\'t your main office.',
+        label_override: count > 1
+          ? `We found ${count} office addresses on your website, the main one first. Are they correct?`
+          : `We found this address on your website. Is it correct?`,
+        help_override: count > 1
+          ? 'Edit the list if an office has closed or moved.'
+          : 'Edit if your address has changed or this isn\'t your main office.',
         ui_pattern: 'confirmation',
         original_label: 'Physical Company Address',
       };

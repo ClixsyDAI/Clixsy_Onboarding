@@ -17,6 +17,15 @@ interface PSIResponse {
   };
 }
 
+// Of 16 recorded PageSpeed failures, 15 were the old 45 s abort (a mobile
+// Lighthouse run on a heavy site takes longer) and 1 was an HTTP 500 from
+// Google. The scan's other calls end by about 70 s and the wizard waits 90 s,
+// after the 8 s DNS check, so the run gets the whole window and a 429 or 5xx
+// is retried once while time remains.
+export const PAGESPEED_BUDGET_MS = 72_000;
+const RETRY_MIN_REMAINING_MS = 25_000;
+const RETRY_PAUSE_MS = 2_000;
+
 export class PageSpeedProvider implements SiteIntelligenceProvider {
   name = 'pagespeed';
 
@@ -24,12 +33,13 @@ export class PageSpeedProvider implements SiteIntelligenceProvider {
     const key = getPageSpeedKey();
     const encoded = encodeURIComponent(websiteUrl);
 
-    const res = await fetch(
-      `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encoded}&key=${encodeURIComponent(key)}&category=performance&category=accessibility&category=seo&category=best-practices&strategy=mobile`,
-      // A mobile Lighthouse run is the slowest call in a scan (usually 15-40 s).
-      // Bounded so a stalled run cannot hold the scan past the wizard's 90 s window.
-      { signal: AbortSignal.timeout(45_000) },
-    );
+    const endpoint = `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encoded}&key=${encodeURIComponent(key)}&category=performance&category=accessibility&category=seo&category=best-practices&strategy=mobile`;
+    const deadline = Date.now() + PAGESPEED_BUDGET_MS;
+    let res = await fetch(endpoint, { signal: AbortSignal.timeout(PAGESPEED_BUDGET_MS) });
+    if ((res.status === 429 || res.status >= 500) && deadline - Date.now() >= RETRY_MIN_REMAINING_MS) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+      res = await fetch(endpoint, { signal: AbortSignal.timeout(Math.max(1_000, deadline - Date.now())) });
+    }
 
     if (!res.ok) {
       throw new Error(`PageSpeed Insights API failed (${res.status})`);

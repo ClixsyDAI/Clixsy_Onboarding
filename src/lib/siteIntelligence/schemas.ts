@@ -47,6 +47,7 @@ export const siteInsightsSchema = z.object({
     phone: z.string().optional(),
     email: z.string().optional(),
     address: z.string().optional(),
+    addresses: z.array(z.string()).optional(),
   }).optional(),
   social_links: z.array(z.object({
     platform: z.string(),
@@ -122,6 +123,7 @@ export const metricsSchema = z.object({
   lcp_ms: z.number().optional(),
   fid_ms: z.number().optional(),
   cls: z.number().optional(),
+  pagespeed_unavailable: z.boolean().optional(),
 });
 
 export type Metrics = z.infer<typeof metricsSchema>;

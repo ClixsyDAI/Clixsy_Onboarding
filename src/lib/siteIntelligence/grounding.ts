@@ -36,3 +36,16 @@ export function isGroundedAddress(value: string, corpus: string): boolean {
   const tokens = street.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   return tokens.length > 0 && tokens.every((t) => corpus.includes(t));
 }
+
+/** A colour is kept only when the page's HTML or CSS writes it: as hex (3 or 6 digits) or as rgb(). */
+export function isGroundedColor(value: string, corpus: string): boolean {
+  const m = value.trim().toLowerCase().match(/^#?([0-9a-f]{3}|[0-9a-f]{6})$/);
+  if (!m) return false;
+  const hex = m[1];
+  const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex;
+  const short = full[0] === full[1] && full[2] === full[3] && full[4] === full[5] ? `${full[0]}${full[2]}${full[4]}` : null;
+  const hexForms = [`#${full}`, ...(short ? [`#${short}`] : [])];
+  if (hexForms.some((h) => new RegExp(`${h}(?![0-9a-f])`).test(corpus))) return true;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
+  return new RegExp(`rgba?\\(\\s*${r}\\s*[, ]\\s*${g}\\s*[, ]\\s*${b}\\s*[,/) ]`).test(corpus);
+}
