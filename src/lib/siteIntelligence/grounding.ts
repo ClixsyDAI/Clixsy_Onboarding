@@ -137,6 +137,43 @@ export function isGroundedSummary(summary: string, visibleText: string): boolean
   return myPairs.filter((p) => pagePairs.has(p)).length / myPairs.length >= SUMMARY_PAIR_SHARE;
 }
 
+/**
+ * A page can back a summary only when it has a body beyond that summary: its
+ * visible text (link targets excluded) is at least THIN_PAGE_CHARS long and the
+ * summary is at most 40% of it. A page that is one sentence long has no
+ * business description to summarise, only that sentence. A paragraph lifted
+ * from the page as it is passes `''` as the summary, so only the length test applies.
+ */
+export const SUMMARY_MAX_PAGE_SHARE = 0.4;
+export function pageHasBodyBeyond(summary: string, visibleText: string): boolean {
+  const page = visibleText.replace(/\s+/g, ' ').trim().length;
+  return page >= THIN_PAGE_CHARS && summary.trim().length <= page * SUMMARY_MAX_PAGE_SHARE;
+}
+
+const US_STATES = 'AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY';
+
+/**
+ * Street addresses the page writes out in full (number, street, city, state, ZIP).
+ * Read from the page text, so each one is on the page by construction. One entry
+ * per street number and ZIP, in the order the page gives them.
+ */
+export function extractStreetAddresses(visibleText: string): string[] {
+  const re = new RegExp(
+    `(?<![\\w-])\\d{1,5}(?:-\\d{1,5})?\\s+(?:\\d+(?:st|nd|rd|th)|[A-Za-z][A-Za-z.'-]*)[A-Za-z0-9 .,'#&-]{2,70}?,?\\s+(?:${US_STATES}|New York)\\.?,?\\s+\\d{5}(?:-\\d{4})?(?!\\d)`,
+    'g',
+  );
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of visibleText.replace(/\s+/g, ' ').matchAll(re)) {
+    const line = m[0].trim();
+    const key = `${line.match(/^\d+/)?.[0]}|${line.match(/(\d{5})(?:-\d{4})?$/)?.[1]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(line);
+  }
+  return out;
+}
+
 const GENERATOR_PLATFORMS: Array<[RegExp, string]> = [
   [/wordpress/i, 'WordPress'],
   [/wix\.com/i, 'Wix'],

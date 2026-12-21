@@ -174,6 +174,11 @@ export function sanitiseLocations(candidates: readonly string[]): string[] {
 // memberships. Must be presented at time of proposal. Some exclusions
 // may apply. Offers expire on 6/30/26" as the business summary.
 const SUMMARY_REJECT_PHRASES = [
+  // Form prompts and calls to action are page furniture, not a business description
+  'fill out',
+  'form below',
+  'respond to you',
+  'click here',
   // Original Stage 11 set — marketing-consent / privacy / TOS
   'consent',
   'agree to receive',

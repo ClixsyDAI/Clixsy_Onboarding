@@ -12,7 +12,8 @@ import {
   stripHtmlTags,
 } from '../extraction-sanitisers';
 import {
-  THIN_PAGE_CHARS,
+  extractStreetAddresses,
+  pageHasBodyBeyond,
   buildCorpus,
   detectPlatform,
   isGroundedAddress,
@@ -361,7 +362,7 @@ function parseMarkdownForInsights(
     // Too little real prose after cleaning, or badge/nav shape — try
     // the next paragraph rather than ship a stub.
     if (candidate.replace(/\s/g, '').length < 30) continue;
-    if (!passesProseShape(candidate)) continue;
+    if (!passesProseShape(candidate) || !passesSummaryHygiene(candidate)) continue;
     businessSummary = candidate;
     break;
   }
@@ -697,7 +698,7 @@ cms_platform per the schema.`,
           return ok;
         };
         if (d.business_name && typeof d.business_name === 'string' && grounded('business_name', isGroundedText(d.business_name, corpus))) brandName = d.business_name;
-        if (d.business_summary && typeof d.business_summary === 'string' && grounded('business_summary', homepageMarkdown.trim().length >= THIN_PAGE_CHARS && isGroundedSummary(d.business_summary, pageVisibleText))) {
+        if (d.business_summary && typeof d.business_summary === 'string' && grounded('business_summary', pageHasBodyBeyond(d.business_summary, visibleMarkdownText(homepageMarkdown)) && isGroundedSummary(d.business_summary, pageVisibleText))) {
           // LLM occasionally echoes markdown image/link syntax back into
           // the summary field. Same sanitisation as the fallback parser.
           // Stage 11 / Fix 3: also run the hygiene check — drop summaries
@@ -832,7 +833,7 @@ cms_platform per the schema.`,
         if (!phone && parsed.phone) phone = parsed.phone;
         if (!email && parsed.email) email = parsed.email;
         if (!address && parsed.address) address = parsed.address;
-        if (!businessSummary && parsed.businessSummary && allContent.trim().length >= THIN_PAGE_CHARS && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
+        if (!businessSummary && parsed.businessSummary && pageHasBodyBeyond(parsed.businessSummary, visibleMarkdownText(homepageMarkdown)) && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
           // Stage 11 / Fix 3: gate the markdown-fallback summary on the
           // same hygiene check so consent-boilerplate paragraphs don't
           // sneak through this path either.
@@ -847,9 +848,18 @@ cms_platform per the schema.`,
 
     // No grounded summary from the extraction: use the page's own first paragraph
     // of prose. A thin page has none.
-    if (!businessSummary && homepageMarkdown.trim().length >= THIN_PAGE_CHARS) {
+    if (!businessSummary) {
       const paragraph = parseMarkdownForInsights(homepageMarkdown, pageTitle, websiteUrl).businessSummary;
-      if (paragraph && passesSummaryHygiene(paragraph)) businessSummary = paragraph;
+      if (paragraph && passesSummaryHygiene(paragraph) && pageHasBodyBeyond('', visibleMarkdownText(homepageMarkdown))) businessSummary = paragraph;
+    }
+
+    // When the extraction model found an office list (two or more) it can miss some.
+    // Every full street address the page itself writes out is added, once per number and ZIP.
+    const officeKey = (a: string) => `${a.match(/\d+/)?.[0]}|${a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1]}`;
+    const haveOffice = new Set(officeAddresses.map(officeKey));
+    for (const a of officeAddresses.length >= 2 ? extractStreetAddresses(pageVisibleText) : []) {
+      if (officeAddresses.length >= 20) break;
+      if (!haveOffice.has(officeKey(a))) { haveOffice.add(officeKey(a)); officeAddresses.push(a); }
     }
 
     // The platform comes from the page source only: a generator meta tag or an
