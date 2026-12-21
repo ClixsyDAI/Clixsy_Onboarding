@@ -682,6 +682,31 @@ async function main() {
       failWrites.add("admin_activity_log");
       const failed = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
       assert(failed.status === 200, "a failed conflict log write never fails the resubmission");
+
+      installStub();
+      seed();
+      staffEdit("goals_strategy", "success_definition", "Staff goal");
+      db.onboarding_versions.push({
+        session_id: SESSION_ID,
+        client_id: CLIENT_ID,
+        workbook_id: TEST_WORKBOOK,
+        version: 2,
+        kind: "staff_edit",
+        actor_type: "staff",
+        actor: "staff",
+        changed_fields: [],
+        snapshot: Object.fromEntries(db.onboarding_answers.map((a) => [a.step_key as string, a.answers])),
+        note: null,
+        is_test: true,
+      });
+      await saveDraft("goals_strategy", { success_definition: "Client goal" });
+      assert((draftOf("goals_strategy")?.answers as Row).__base !== undefined && ((draftOf("goals_strategy")?.answers as Row).__base as Row).success_definition === "Staff goal", "the draft started after the staff edit records the staff value as its base");
+      await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(answerOf("goals_strategy").success_definition === "Client goal", "a staff edit made before the draft started is overwritten by the client's change to that field");
+      assert(conflictRows().length === 1, "and it is logged as one conflict row");
+      const late = conflictRows()[0].detail as { test: boolean; version: number; fields: { path: string; base: unknown; staff: unknown; client: unknown }[] };
+      const lf = late.fields[0];
+      assert(late.test === true && late.version === 3 && late.fields.length === 1 && lf.path === "goals_strategy.success_definition" && lf.base === "More calls" && lf.staff === "Staff goal" && lf.client === "Client goal", "the row holds the last-submission value as base, with the staff and client values");
     }
 
     console.log = origLog;
