@@ -123,6 +123,23 @@ async function main() {
     {
       const scraped: string[] = [];
       stubFetch((u, b) => {
+        if (u.endsWith('/v2/map')) return { status: 200, body: { success: true, links: [
+          'https://example.com/', 'http://example.com', 'https://example.com/about', 'https://example.com/about/', 'http://www.example.com/about',
+          'https://www.example.com/contact',
+        ] } };
+        scraped.push(String(b.url));
+        return { status: 200, body: scrapeBody({ json: { business_name: 'Example' } }) };
+      });
+      const apex = await new FirecrawlProvider().run('https://example.com');
+      const keys = (apex.insights?.key_pages ?? []).map((k) => k.url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/+$/, ''));
+      assert(new Set(keys).size === keys.length, `each page is listed once (got ${keys.join(' ')})`);
+      const scrapedKeys = scraped.map((u) => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/+$/, ''));
+      assert(scrapedKeys.filter((k) => k === 'example.com/about').length === 1, 'scheme, slash and www variants of one URL are scraped once');
+      assert(scrapedKeys.includes('example.com/contact'), 'a www link is not skipped when the scan started on the apex domain');
+    }
+    {
+      const scraped: string[] = [];
+      stubFetch((u, b) => {
         if (u.endsWith('/v2/map')) return { status: 200, body: { success: true, links: ['https://a.com/', 'https://a.com/styles.css', 'https://a.com/cdn-cgi/trace', 'https://a.com/s.js', 'https://a.com/about'] } };
         scraped.push(String(b.url));
         return { status: 200, body: scrapeBody({ json: { business_name: 'A' } }) };
@@ -203,6 +220,17 @@ async function main() {
       const one = siteInsightsSchema.parse(single.insights);
       const oneEntry = buildPrefillMap(one, { analytics: [], frameworks: [], other: [] }, brandingSchema.parse({}))['physical_address'];
       assert(oneEntry?.suggested_value === offices[0] && !single.insights?.contact_public?.addresses, 'a single-address site behaves as before');
+
+      stubFetch((u) => (u.endsWith('/v2/map')
+        ? { status: 200, body: { success: true, links: [] } }
+        : { status: 200, body: scrapeBody({ html, json: { business_name: 'Cellino Law', primary_services: ['Car Accident Law'], office_addresses: offices } }) }));
+      const noMain = await new FirecrawlProvider().run('https://www.cellinolaw.com');
+      assert((noMain.insights?.contact_public?.addresses ?? []).length === 4 && !noMain.insights?.contact_public?.address, 'office addresses survive when no single main address was extracted');
+      const noMainInsights = siteInsightsSchema.parse(noMain.insights);
+      const noMainEntry = buildPrefillMap(noMainInsights, { analytics: [], frameworks: [], other: [] }, brandingSchema.parse({}))['physical_address'];
+      assert(String(noMainEntry?.suggested_value).split('\n').length === 4, 'physical_address is pre-filled with all 4 offices without a main address');
+      const noMainOverrides = buildQuestionOverrides(noMainInsights, undefined, { analytics: [], frameworks: [], other: [] });
+      assert(String(noMainOverrides['physical_address']?.label_override).includes('4 office addresses'), 'the confirmation card still appears without a main address');
     }
 
     // =========================================================

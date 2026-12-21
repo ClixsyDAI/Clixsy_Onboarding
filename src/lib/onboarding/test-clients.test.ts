@@ -21,6 +21,7 @@ const BEARER = "test-bearer-token-not-a-real-credential";
 const SESSION_ID = "3f6b1a2c-0000-4000-8000-000000000001";
 const CLIENT_ID = "a1c4e9d2-0000-4000-8000-000000000002";
 const SI_ID = "5e5e5e5e-0000-4000-8000-000000000003";
+const REPLACED_SI_ID = "5e5e5e5e-0000-4000-8000-000000000004";
 
 type Call = { method: string; url: string; body: string };
 let calls: Call[] = [];
@@ -189,7 +190,9 @@ async function main() {
       installStub();
       tables = {
         clients: [{ id: CLIENT_ID, workbook_id: "test-0123456789abcdef" }, { id: "real-1", workbook_id: "AbC123xyz" }],
-        onboarding_sessions: [{ id: SESSION_ID, site_intelligence_id: SI_ID }],
+        onboarding_sessions: [{ id: SESSION_ID, site_intelligence_id: SI_ID, created_at: "2026-12-19T00:00:00Z" }],
+        onboarding_audit_events: [{ payload: { website_url: "https://example.com" } }],
+        onboarding_site_intelligence: [{ id: REPLACED_SI_ID }],
       };
       const { DELETE, GET } = await import("../../app/api/admin/test-sessions/route");
       const res = await DELETE(authed("DELETE"));
@@ -202,6 +205,9 @@ async function main() {
           "onboarding_audit_events,onboarding_open_events,onboarding_field_edits,onboarding_reminders,onboarding_answer_drafts,onboarding_answers,client_brief_versions,onboarding_sessions,onboarding_site_intelligence,pm_tracker_pushes,onboarding_versions,clients",
         "delete order: session children (drafts included), brief versions, sessions, site intelligence, pushes, onboarding versions, clients",
       );
+      const siDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("onboarding_site_intelligence"));
+      const siUrl = siDelete ? decodeURIComponent(siDelete.url) : "";
+      assert(siUrl.includes(SI_ID) && siUrl.includes(REPLACED_SI_ID), "scans the session replaced are deleted with the linked one");
       const draftsDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("onboarding_answer_drafts"));
       assert(!!draftsDelete && draftsDelete.url.includes(SESSION_ID), "drafts are deleted by the test sessions' ids");
       const versionsDelete = calls.find((c) => c.method === "DELETE" && c.url.includes("onboarding_versions"));
