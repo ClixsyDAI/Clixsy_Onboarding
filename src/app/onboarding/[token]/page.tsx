@@ -1,4 +1,6 @@
+import { notFound } from 'next/navigation';
 import OnboardingShell from '@/components/onboarding/OnboardingShell';
+import { getSessionByToken } from '@/lib/supabase/server';
 
 interface OnboardingPageProps {
   params: Promise<{ token: string }>;
@@ -21,6 +23,17 @@ export default async function OnboardingPage({ params, searchParams }: Onboardin
   // Sprint 2 / #4: AM-bypass signature rides the `am` query param. Passed
   // through verbatim — verification is server-side in every API route.
   const { am, view } = await searchParams;
+
+  // An unknown token answers 404 with the branded not-found page. A lookup that
+  // throws (config or outage) falls through so the shell shows its own error.
+  let session = undefined;
+  try {
+    session = await getSessionByToken(token);
+  } catch (err) {
+    console.error('onboarding page: session lookup threw', err instanceof Error ? err.message : err);
+  }
+  if (session === null) notFound();
+
   return <OnboardingShell token={token} amToken={am ?? null} view={view ?? null} />;
 }
 
