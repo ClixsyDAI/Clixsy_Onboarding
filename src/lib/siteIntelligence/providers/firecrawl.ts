@@ -3,16 +3,28 @@ import type { Evidence } from '../schemas';
 import { getFirecrawlKey } from '../config';
 import { extractColorsFromHtml, extractFontsFromHtml } from '../branding-extractor';
 import { extractPhoneFromHtml } from '../phone-extractor';
-import { sanitiseBrandName, extractJsonLdName } from '../brand-name-sanitiser';
+import { sanitiseBrandName, extractJsonLdName, extractSiteNames } from '../brand-name-sanitiser';
 import {
   sanitiseLocations,
-  sanitiseBusinessSummary,
   passesSummaryHygiene,
   passesProseShape,
   passesServiceHygiene,
   stripHtmlTags,
 } from '../extraction-sanitisers';
-import { THIN_PAGE_CHARS, buildCorpus, isGroundedAddress, isGroundedColor, isGroundedEmail, isGroundedPhone, isGroundedText } from '../grounding';
+import {
+  THIN_PAGE_CHARS,
+  buildCorpus,
+  detectPlatform,
+  isGroundedAddress,
+  isGroundedColor,
+  isGroundedEmail,
+  isGroundedLocation,
+  isGroundedPhone,
+  isGroundedSummary,
+  isGroundedText,
+  visibleHtmlText,
+  visibleMarkdownText,
+} from '../grounding';
 import { cleanPageTitle, genericTitles, isRealPageUrl, keyPageTitle } from '../key-pages';
 import { parse as parseHtml } from 'node-html-parser';
 import { ScanError, classifyFetchFailure, classifyFirecrawlFailureBody, classifyFirecrawlHttp } from '../scan-errors';
@@ -383,7 +395,6 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     let email: string | undefined;
     let address: string | undefined;
     let officeAddresses: string[] = [];
-    let cmsDetected: string | undefined;
 
     const host = extractDomain(websiteUrl);
     const startedAt = Date.now();
@@ -458,13 +469,6 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
           }
           if (metadata.title && typeof metadata.title === 'string') {
             pageTitle = metadata.title;
-            // Stage 10 / Fix 1: keep the naive first-segment-of-title as
-            // a SEED candidate only — `brandName` here will be re-checked
-            // (and possibly overridden) by the sanitiser before we return.
-            // Previously this was the final value for a lot of sites and
-            // produced meta-title-style brand names on goarco, belred, etc.
-            const titleParts = metadata.title.split(/[|\-–—:]/);
-            brandName = titleParts[0]?.trim();
           }
           if (metadata.ogImage && typeof metadata.ogImage === 'string') logoUrl = metadata.ogImage;
           if (metadata.sourceURL && typeof metadata.sourceURL === 'string') {
@@ -490,11 +494,6 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
         if (homepageHtml && !firstH1) {
           const candidate = extractFirstUsableH1(homepageHtml);
           if (candidate) firstH1 = candidate;
-        }
-
-        // Check for WordPress indicators in the HTML/markdown
-        if (homepageMarkdown.includes('wp-content') || homepageMarkdown.includes('wordpress')) {
-          cmsDetected = 'WordPress';
         }
 
         // Social links
@@ -679,6 +678,13 @@ cms_platform per the schema.`,
       };
     }
 
+    const pageVisibleText = [
+      visibleMarkdownText(homepageMarkdown),
+      visibleHtmlText(homepageHtml),
+      visibleMarkdownText(pageTitle),
+      visibleMarkdownText(metaText),
+    ].join('\n');
+
     try {
       console.log(`[Firecrawl] json extraction keys=${homepageJson ? Object.keys(homepageJson).join(',') : 'none'}`);
 
@@ -691,7 +697,7 @@ cms_platform per the schema.`,
           return ok;
         };
         if (d.business_name && typeof d.business_name === 'string' && grounded('business_name', isGroundedText(d.business_name, corpus))) brandName = d.business_name;
-        if (d.business_summary && typeof d.business_summary === 'string' && grounded('business_summary', homepageMarkdown.trim().length >= THIN_PAGE_CHARS)) {
+        if (d.business_summary && typeof d.business_summary === 'string' && grounded('business_summary', homepageMarkdown.trim().length >= THIN_PAGE_CHARS && isGroundedSummary(d.business_summary, pageVisibleText))) {
           // LLM occasionally echoes markdown image/link syntax back into
           // the summary field. Same sanitisation as the fallback parser.
           // Stage 11 / Fix 3: also run the hygiene check — drop summaries
@@ -702,7 +708,6 @@ cms_platform per the schema.`,
           const cleaned = cleanProseForDisplay(d.business_summary);
           if (passesSummaryHygiene(cleaned)) businessSummary = cleaned;
         }
-        if (d.cms_platform && typeof d.cms_platform === 'string') cmsDetected = d.cms_platform;
 
         // p4-1b: per-ITEM hygiene — junk entries (badge text, prices,
         // percentages) are dropped individually; the rest of the scan
@@ -730,7 +735,7 @@ cms_platform per the schema.`,
           // sanitiseLocations drops the obvious junk; the prompt update
           // above tells the LLM to stop producing them in the first place.
           const cleanLocs = sanitiseLocations(
-            d.locations_cities.filter((v): v is string => typeof v === 'string' && grounded('location', isGroundedText(v, corpus)))
+            d.locations_cities.filter((v): v is string => typeof v === 'string' && grounded('location', isGroundedLocation(v, pageVisibleText)))
           );
           for (let i = 0; i < cleanLocs.length; i++) {
             const loc = cleanLocs[i];
@@ -798,8 +803,10 @@ cms_platform per the schema.`,
       );
       for (const markdown of pageResults) if (markdown) pagesContent.push(markdown);
 
-      if (pagesContent.length > 0) {
-        const allContent = pagesContent.join('\n\n');
+      const distinctPages = [...new Set(pagesContent)];
+      if (distinctPages.length > 0) {
+        const allContent = distinctPages.join('\n\n');
+        const allVisibleText = `${pageVisibleText}\n${visibleMarkdownText(allContent)}`;
         const parsed = parseMarkdownForInsights(allContent, pageTitle, websiteUrl);
 
         if (services.length === 0 && parsed.services.length > 0) {
@@ -817,7 +824,7 @@ cms_platform per the schema.`,
             // sanitiseLocations works on raw strings; the markdown
             // parser produces structured {name, type, ...} entries.
             // Reuse the per-string hygiene check directly.
-            !!l.name && sanitiseLocations([l.name]).length > 0
+            !!l.name && sanitiseLocations([l.name]).length > 0 && isGroundedLocation(l.name, allVisibleText)
           );
           locations = cleanParsedLocs;
           console.log(`[Firecrawl] Parsed ${locations.length} locations from markdown (after sanitise)`);
@@ -825,7 +832,7 @@ cms_platform per the schema.`,
         if (!phone && parsed.phone) phone = parsed.phone;
         if (!email && parsed.email) email = parsed.email;
         if (!address && parsed.address) address = parsed.address;
-        if (!businessSummary && parsed.businessSummary) {
+        if (!businessSummary && parsed.businessSummary && allContent.trim().length >= THIN_PAGE_CHARS && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
           // Stage 11 / Fix 3: gate the markdown-fallback summary on the
           // same hygiene check so consent-boilerplate paragraphs don't
           // sneak through this path either.
@@ -838,10 +845,16 @@ cms_platform per the schema.`,
       }
     }
 
-    // Detect WordPress from logo URL or known patterns
-    if (!cmsDetected && logoUrl?.includes('wp-content')) {
-      cmsDetected = 'WordPress';
+    // No grounded summary from the extraction: use the page's own first paragraph
+    // of prose. A thin page has none.
+    if (!businessSummary && homepageMarkdown.trim().length >= THIN_PAGE_CHARS) {
+      const paragraph = parseMarkdownForInsights(homepageMarkdown, pageTitle, websiteUrl).businessSummary;
+      if (paragraph && passesSummaryHygiene(paragraph)) businessSummary = paragraph;
     }
+
+    // The platform comes from the page source only: a generator meta tag or an
+    // asset path that belongs to one platform. The extraction model's guess is not used.
+    const cmsDetected = detectPlatform(`${homepageHtml}\n${metaText}\n${homepageMarkdown}`);
 
     // Build key pages list
     const listedPages = new Set(keyPages.map((k) => pageKey(k.url)));
@@ -936,33 +949,22 @@ cms_platform per the schema.`,
     // over the raw LLM candidate, which produced one-word junk like "Walk"
     // (from "Walk-In" copy) on Midwest Express Clinic.
     const jsonLdName = extractJsonLdName(homepageHtml);
+    const siteNames = extractSiteNames(homepageHtml);
     const brandBeforeSanitise = brandName;
     brandName = sanitiseBrandName({
       jsonLdName,
+      logoAlt: siteNames.logoAlt,
       rawCandidate: brandName,
-      ogSiteName,
+      ogSiteName: ogSiteName ?? siteNames.ogSiteName,
+      applicationName: siteNames.applicationName,
+      websiteName: siteNames.websiteName,
+      copyrightHolder: siteNames.copyrightHolder,
       pageTitle: pageTitle || undefined,
       h1: firstH1,
       websiteUrl,
     });
     if (brandBeforeSanitise !== brandName) {
       console.log(`[Firecrawl] brand_name sanitised: "${brandBeforeSanitise}" → "${brandName}"`);
-    }
-
-    // Stage 11 / Fix 3: catch-all summary fallback. If we got nothing or
-    // the LLM produced boilerplate, sanitiseBusinessSummary returns a
-    // generic "[Brand] is a local business." line so downstream surfaces
-    // (welcome wizard, WHAT WE FOUND panel, admin analysis pane) always
-    // have something readable. Vertical is unknown at scrape time —
-    // session vertical is set later in the admin Create flow — so the
-    // fallback uses the neutral "local business" form rather than a
-    // vertical-specific one.
-    const summaryBeforeFallback = businessSummary;
-    businessSummary = sanitiseBusinessSummary(businessSummary, brandName || '');
-    if (summaryBeforeFallback !== businessSummary) {
-      console.log(
-        `[Firecrawl] business_summary fallback applied: was=${summaryBeforeFallback ? `"${summaryBeforeFallback.slice(0, 40)}…"` : '(empty)'} → "${businessSummary}"`,
-      );
     }
 
     console.log(`[Firecrawl] Final: brand="${brandName}", services=${services.length}, locations=${locations.length}, screenshot=${!!screenshotUrl}, cms=${cmsDetected || 'none'}, colors=${colors.length}, fonts=${fonts.length}`);

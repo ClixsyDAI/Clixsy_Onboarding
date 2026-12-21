@@ -49,3 +49,125 @@ export function isGroundedColor(value: string, corpus: string): boolean {
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
   return new RegExp(`rgba?\\(\\s*${r}\\s*[, ]\\s*${g}\\s*[, ]\\s*${b}\\s*[,/) ]`).test(corpus);
 }
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', copy: '©', reg: '®' };
+
+export function decodeEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h: string) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_m, d: string) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&([a-z]+);/gi, (m, n: string) => ENTITIES[n.toLowerCase()] ?? m);
+}
+
+/** The text a visitor reads in the HTML: no scripts, styles, comments, tags or attribute values (so no URLs). */
+export function visibleHtmlText(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<(script|style|noscript|svg|template)\b[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<[^>]+>/g, ' '),
+  ).replace(/\s+/g, ' ');
+}
+
+/** Markdown as the page reads: link and image targets and bare URLs removed, link text kept. */
+export function visibleMarkdownText(md: string): string {
+  return md
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ');
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A place (city, region, state) is kept only when the page's visible text writes
+ * it as a whole phrase, with a capital letter, outside any URL. Substrings of
+ * other words ("york" in "yorkshire"), URL paths and script text do not count.
+ */
+export function isGroundedLocation(value: string, visibleText: string): boolean {
+  const tokens = value.split(/[^a-z0-9]+/i).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const re = new RegExp(`(^|[^a-z0-9])${tokens.map(escapeRe).join('[^a-z0-9]+')}(?![a-z0-9])`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(visibleText)) !== null) {
+    if (/[A-Z]/.test(visibleText[m.index + m[1].length])) return true;
+  }
+  return false;
+}
+
+const SUMMARY_STOPWORDS = new Set([
+  'that', 'this', 'with', 'from', 'have', 'which', 'their', 'there', 'about', 'also', 'into', 'than', 'then',
+  'them', 'they', 'will', 'your', 'ours', 'what', 'when', 'where', 'while', 'been', 'being', 'were', 'does',
+  'such', 'both', 'each', 'more', 'most', 'other', 'some', 'only', 'over', 'very', 'including',
+]);
+
+function contentWords(s: string): string[] {
+  return s
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !SUMMARY_STOPWORDS.has(w))
+    .map((w) => (w.length > 4 ? w.replace(/s$/, '') : w));
+}
+
+/** A summary must be mostly the page's own words, in the page's own order. */
+export const SUMMARY_WORD_SHARE = 0.7;
+export const SUMMARY_PAIR_SHARE = 0.5;
+export const SUMMARY_MIN_WORDS = 3;
+
+/**
+ * A summary is kept only when the page's visible text backs it: at least 70% of
+ * its content words (4+ letters, stop words and plural "s" ignored) appear on the
+ * page, and at least half of its neighbouring content-word pairs appear next to
+ * each other there. Words scattered across a page fail the pair test.
+ */
+export function isGroundedSummary(summary: string, visibleText: string): boolean {
+  const mine = contentWords(summary);
+  if (new Set(mine).size < SUMMARY_MIN_WORDS) return false;
+  const page = contentWords(visibleText);
+  const pageWords = new Set(page);
+  const wordShare = mine.filter((w) => pageWords.has(w)).length / mine.length;
+  if (wordShare < SUMMARY_WORD_SHARE) return false;
+  const pagePairs = new Set<string>();
+  for (let i = 0; i + 1 < page.length; i++) pagePairs.add(`${page[i]} ${page[i + 1]}`);
+  const myPairs: string[] = [];
+  for (let i = 0; i + 1 < mine.length; i++) myPairs.push(`${mine[i]} ${mine[i + 1]}`);
+  if (myPairs.length === 0) return false;
+  return myPairs.filter((p) => pagePairs.has(p)).length / myPairs.length >= SUMMARY_PAIR_SHARE;
+}
+
+const GENERATOR_PLATFORMS: Array<[RegExp, string]> = [
+  [/wordpress/i, 'WordPress'],
+  [/wix\.com/i, 'Wix'],
+  [/squarespace/i, 'Squarespace'],
+  [/shopify/i, 'Shopify'],
+  [/webflow/i, 'Webflow'],
+  [/joomla/i, 'Joomla'],
+  [/drupal/i, 'Drupal'],
+];
+
+const SOURCE_PLATFORMS: Array<[RegExp, string]> = [
+  [/\/wp-(?:content|includes|json)\//i, 'WordPress'],
+  [/(?:static\.wixstatic\.com|static\.parastorage\.com)/i, 'Wix'],
+  [/(?:static1\.squarespace\.com|images\.squarespace-cdn\.com|sqspcdn\.com)/i, 'Squarespace'],
+  [/cdn\.shopify\.com/i, 'Shopify'],
+  [/(?:assets\.website-files\.com|cdn\.prod\.website-files\.com)|\bdata-wf-page=/i, 'Webflow'],
+  [/\/sites\/default\/files\/|Drupal\.settings/i, 'Drupal'],
+  [/\/media\/jui\/|\/components\/com_/i, 'Joomla'],
+];
+
+/**
+ * The platform, only from what the page source shows: a generator meta tag, or an
+ * asset path that belongs to one platform. The extraction model's guess never counts.
+ */
+export function detectPlatform(sourceText: string): string | undefined {
+  const metas = sourceText.match(/<meta\b[^>]*>/gi) ?? [];
+  for (const tag of metas) {
+    if (!/\bname\s*=\s*["']generator["']/i.test(tag)) continue;
+    const content = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i)?.[1] ?? '';
+    for (const [re, name] of GENERATOR_PLATFORMS) if (re.test(content)) return name;
+  }
+  for (const [re, name] of SOURCE_PLATFORMS) if (re.test(sourceText)) return name;
+  return undefined;
+}

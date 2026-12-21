@@ -21,16 +21,27 @@
 // they just don't pass the brand-label sniff test (too long, has commas,
 // contains 2+ service-category keywords, embeds a US state name, etc.).
 
+import { parse as parseHtml } from 'node-html-parser';
+import { decodeEntities, visibleHtmlText } from './grounding';
+
 export interface SanitiseInputs {
   /** Highest-trust structured source: the "name" of the first
    *  Organization / LocalBusiness / MedicalBusiness / *Business / *Clinic
    *  node found in the homepage's JSON-LD. Populated by the Firecrawl
    *  provider via extractJsonLdName(homepageHtml). */
   jsonLdName?: string;
+  /** Alt text of the site's logo image (extractSiteNames). */
+  logoAlt?: string;
   /** Whatever the LLM or markdown extractor produced as a brand_name. */
   rawCandidate?: string;
   /** og:site_name tag content if present in the page metadata. */
   ogSiteName?: string;
+  /** <meta name="application-name"> content. */
+  applicationName?: string;
+  /** "name" of the JSON-LD WebSite node. */
+  websiteName?: string;
+  /** Holder named in the footer copyright line (extractSiteNames). */
+  copyrightHolder?: string;
   /** Full <title> tag content. The sanitiser will try splitting on
    *  separators (`-`, `–`, `—`, `|`, `:`) to find a clean segment. */
   pageTitle?: string;
@@ -226,44 +237,126 @@ function titleSegmentCandidates(pageTitle: string): string[] {
   return out;
 }
 
+// Words that describe what a business does or where it is, never who it is.
+// A name made only of these (plus US state names) is a page title, not a name.
+const GENERIC_VOCAB = new Set([
+  'personal', 'injury', 'injuries', 'accident', 'accidents', 'car', 'truck', 'motorcycle', 'wrongful', 'death',
+  'attorney', 'attorneys', 'lawyer', 'lawyers', 'law', 'laws', 'firm', 'firms', 'office', 'offices', 'legal',
+  'defense', 'criminal', 'family', 'divorce', 'estate', 'immigration', 'bankruptcy', 'dui',
+  'hvac', 'plumbing', 'plumber', 'plumbers', 'electrical', 'electric', 'electrician', 'electricians', 'heating',
+  'cooling', 'air', 'conditioning', 'furnace', 'water', 'heater', 'drain', 'sewer', 'repair', 'repairs',
+  'installation', 'maintenance', 'service', 'services', 'home', 'roofing', 'pest', 'control', 'garage', 'door',
+  'doors', 'emergency', 'residential', 'commercial', 'contractor', 'contractors', 'solutions',
+  'top', 'best', 'rated', 'trusted', 'local', 'near', 'me', 'free', 'consultation', 'affordable', 'professional',
+  'experienced', 'welcome', 'the', 'and', 'of', 'in', 'for', 'a', 'an', 'to', 'at', 'your', 'our', 'serving',
+  'associates', 'group', 'partners', 'company', 'co', 'inc', 'llc', 'llp', 'pllc', 'pc', 'corp',
+]);
+
+const STATE_RE = new RegExp(`\\b(?:${US_STATE_TOKENS.map((t) => t.replace(/ /g, '\\s+')).join('|')})\\b`, 'gi');
+
+/**
+ * True when `name` is a practice area or service plus a place with no proper
+ * name in it: "Utah Personal Injury Attorney", "New York HVAC Services",
+ * "Personal Injury Lawyers In Florida", "Top". A place clause after " in " /
+ * " serving " / " near " is ignored; US state names and capitalised postal codes
+ * count as places.
+ */
+export function isGenericName(name: string): boolean {
+  const cut = name.split(/\s+(?:in|serving|near)\s+/i)[0];
+  const noStates = cut.replace(STATE_RE, ' ').replace(/\b[A-Z]{2}\b/g, (m, off: number) =>
+    off > 0 && US_STATE_POSTALS.includes(m.toLowerCase()) ? ' ' : m,
+  );
+  const tokens = noStates.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return !tokens.some((t) => !GENERIC_VOCAB.has(t.toLowerCase()));
+}
+
+function hasGenericWord(name: string): boolean {
+  return name.split(/[^A-Za-z0-9]+/).some((t) => GENERIC_VOCAB.has(t.toLowerCase()) && t.length > 2);
+}
+
+function tidyName(raw: string): string {
+  return decodeEntities(raw)
+    .replace(/\s+/g, ' ')
+    .replace(/[\s|\-–—:•·,]+$/, '')
+    .replace(/^[\s|\-–—:•·,]+/, '')
+    .trim();
+}
+
+const MAX_OWN_NAME_LENGTH = 60;
+
+/**
+ * The site's own name for itself (organization markup, logo alt text, site
+ * name, copyright holder). Longer service lists are allowed here because the
+ * site wrote the name; only a generic title or junk is refused.
+ */
+function passesOwnName(name: string): boolean {
+  if (!name || name.length > MAX_OWN_NAME_LENGTH || !/[A-Za-z]/.test(name)) return false;
+  const tokens = name.split(/\s+/);
+  if (tokens.length === 1) {
+    const lc = name.toLowerCase();
+    if (SINGLE_WORD_STOPWORDS.has(lc) || name.length < MIN_SINGLE_WORD_LENGTH || name === lc) return false;
+  }
+  return !isGenericName(name);
+}
+
+/**
+ * Page-title-grade sources (the extractor's guess, title segments, H1): the
+ * usual hygiene, not generic, and a name that mixes in service words must share
+ * a word with the domain, so "Melbourne Injury Lawyer" on andrewpickettlaw.com
+ * is refused while "Jungle Law" on junglelaw.com is kept.
+ */
+function passesTitleGrade(name: string, domainRoot: string): boolean {
+  if (!passesBrandHygiene(name) || isGenericName(name)) return false;
+  if (!hasGenericWord(name)) return true;
+  return name
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some((t) => t.length >= 4 && !GENERIC_VOCAB.has(t) && domainRoot.includes(t));
+}
+
 /**
  * Top-level: choose the best brand-label candidate from the available
  * signals, falling back through them in order of trust.
  *
- *   1. JSON-LD Organization/LocalBusiness/*Business/*Clinic "name".
- *   2. og:site_name from the page metadata, if it passes.
- *   3. The original LLM / markdown extractor result, if it passes.
- *   4. Each segment of the page title, if any pass.
- *   5. The H1, if it passes.
- *   6. Domain-derived name (always returns SOMETHING).
+ *   1. JSON-LD Organization/LocalBusiness/LegalService/*Business/*Clinic "name".
+ *   2. Logo image alt text.
+ *   3. Site name: og:site_name, application-name, JSON-LD WebSite name.
+ *   4. Footer copyright holder.
+ *      Steps 1-4 keep their order; a name that lists services loses only to
+ *      a later one in that order that is its short label.
+ *   5. The original LLM / markdown extractor result, if it passes.
+ *   6. Each segment of the page title, if any pass.
+ *   7. The H1, if it passes.
+ *   8. Domain-derived name (always returns SOMETHING).
+ * A generic descriptive title is refused at every step.
  */
 export function sanitiseBrandName(inputs: SanitiseInputs): string {
-  const candidates: { source: string; value: string }[] = [];
-
-  // Trust order: structured JSON-LD name → operator-set og:site_name → raw
-  // LLM candidate → title segments → H1 → (domain fallback below).
-  if (inputs.jsonLdName) {
-    candidates.push({ source: 'json-ld', value: inputs.jsonLdName });
-  }
-  if (inputs.ogSiteName) {
-    candidates.push({ source: 'og:site_name', value: inputs.ogSiteName });
-  }
-  if (inputs.rawCandidate) {
-    candidates.push({ source: 'raw', value: inputs.rawCandidate });
-  }
-  if (inputs.pageTitle) {
-    for (const seg of titleSegmentCandidates(inputs.pageTitle)) {
-      candidates.push({ source: 'title-segment', value: seg });
-    }
-  }
-  if (inputs.h1) {
-    candidates.push({ source: 'h1', value: inputs.h1 });
+  const own = [
+    inputs.jsonLdName,
+    inputs.logoAlt,
+    inputs.ogSiteName,
+    inputs.applicationName,
+    inputs.websiteName,
+    inputs.copyrightHolder,
+  ];
+  const ownNames = own.map((raw) => (raw ? tidyName(raw) : '')).filter(passesOwnName);
+  // When the first name lists services ("Cellino Law Injury Attorneys"), a later
+  // site name that is just its short label ("Cellino Law") is used instead.
+  const [first] = ownNames;
+  if (first) {
+    if (passesBrandHygiene(first)) return first;
+    const firstLc = first.toLowerCase();
+    return ownNames.find((n) => passesBrandHygiene(n) && firstLc.includes(n.toLowerCase())) ?? first;
   }
 
-  for (const c of candidates) {
-    if (passesBrandHygiene(c.value)) {
-      return c.value.trim();
-    }
+  const domainRoot = domainBrandName(inputs.websiteUrl).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const titleGrade: string[] = [];
+  if (inputs.rawCandidate) titleGrade.push(inputs.rawCandidate);
+  if (inputs.pageTitle) titleGrade.push(...titleSegmentCandidates(inputs.pageTitle));
+  if (inputs.h1) titleGrade.push(inputs.h1);
+  for (const raw of titleGrade) {
+    const name = tidyName(raw);
+    if (passesTitleGrade(name, domainRoot)) return name;
   }
   return domainBrandName(inputs.websiteUrl);
 }
@@ -281,6 +374,11 @@ export function sanitiseBrandName(inputs: SanitiseInputs): string {
 // provider calls it with the homepage rawHtml and threads the result into
 // SanitiseInputs.jsonLdName.
 
+const ORGANIZATION_TYPES = new Set([
+  'legalservice', 'professionalservice', 'attorney', 'notary', 'plumber', 'electrician', 'locksmith',
+  'roofingcontractor', 'generalcontractor', 'housepainter', 'movingcompany', 'corporation', 'store', 'onlinestore',
+]);
+
 function isOrganizationType(rawType: unknown): boolean {
   const types = Array.isArray(rawType) ? rawType : [rawType];
   return types.some((t) => {
@@ -293,13 +391,14 @@ function isOrganizationType(rawType: unknown): boolean {
       lc === 'hospital' ||
       lc === 'physician' ||
       lc === 'dentist' ||
-      lc === 'medicalorganization'
+      lc === 'medicalorganization' ||
+      ORGANIZATION_TYPES.has(lc)
     );
   });
 }
 
-export function extractJsonLdName(html: string | undefined | null): string | undefined {
-  if (!html) return undefined;
+function jsonLdNodes(html: string): Record<string, unknown>[] {
+  const all: Record<string, unknown>[] = [];
   const blockRe =
     /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let block: RegExpExecArray | null;
@@ -321,11 +420,82 @@ export function extractJsonLdName(html: string | undefined | null): string | und
       }
     };
     collect(data);
-    for (const node of nodes) {
-      if (isOrganizationType(node['@type']) && typeof node.name === 'string' && node.name.trim()) {
-        return node.name.trim();
-      }
+    all.push(...nodes);
+  }
+  return all;
+}
+
+export function extractJsonLdName(html: string | undefined | null): string | undefined {
+  if (!html) return undefined;
+  for (const node of jsonLdNodes(html)) {
+    if (isOrganizationType(node['@type']) && typeof node.name === 'string' && node.name.trim()) {
+      return node.name.trim();
     }
   }
   return undefined;
+}
+
+const LOGO_ALT_NOISE =
+  /\b(?:logo|logos|header|footer|main|site|new|image|img|icon|sticky|mobile|desktop|primary|link\s+to|go\s+to|home\s*page|homepage|back\s+to)\b/gi;
+
+function logoAltName(alt: string): string {
+  if (/[_/]|\.(?:png|jpe?g|svg|webp|gif)\b/i.test(alt)) return '';
+  return tidyName(alt.replace(LOGO_ALT_NOISE, ' '));
+}
+
+const COPYRIGHT_RE =
+  /(?:©|\(c\)|copyright)\s*(?:©)?\s*(?:\d{4}(?:\s*[-–—]\s*\d{4})?)?\s*[,:.]?\s*(?:by\s+)?([^|•·\n]{2,80}?)(?=\s*(?:\.\s|\.$|all\s+rights|\||•|·|–|—|\s-\s|privacy|terms|sitemap|powered|website\s+by|web\s+design|designed|$))/gi;
+
+export interface SiteNames {
+  logoAlt?: string;
+  ogSiteName?: string;
+  applicationName?: string;
+  websiteName?: string;
+  copyrightHolder?: string;
+}
+
+/**
+ * Every name the homepage HTML gives for the site itself: logo alt text,
+ * og:site_name, application-name, the JSON-LD WebSite name and the footer
+ * copyright holder. Pure, never throws.
+ */
+export function extractSiteNames(html: string | undefined | null): SiteNames {
+  const out: SiteNames = {};
+  if (!html) return out;
+  try {
+    const root = parseHtml(html, { comment: false });
+    const meta = (key: string, attr: 'name' | 'property') =>
+      root.querySelectorAll('meta').find((m) => m.getAttribute(attr)?.toLowerCase() === key)?.getAttribute('content')?.trim() || undefined;
+    out.ogSiteName = meta('og:site_name', 'property');
+    out.applicationName = meta('application-name', 'name');
+    for (const img of root.querySelectorAll('img')) {
+      const alt = img.getAttribute('alt');
+      if (!alt) continue;
+      const marker = `${img.getAttribute('class') ?? ''} ${img.getAttribute('id') ?? ''} ${img.getAttribute('src') ?? ''} ${alt}`;
+      if (!/logo/i.test(marker)) continue;
+      const name = logoAltName(decodeEntities(alt));
+      if (passesOwnName(name)) {
+        out.logoAlt = name;
+        break;
+      }
+    }
+    const footers = root.querySelectorAll('footer');
+    const footerHtml = footers.length > 0 ? footers.map((f) => f.toString()).join(' ') : html;
+    const text = visibleHtmlText(footerHtml);
+    for (const m of text.matchAll(COPYRIGHT_RE)) {
+      const holder = tidyName(m[1]);
+      if (passesOwnName(holder)) {
+        out.copyrightHolder = holder;
+        break;
+      }
+    }
+  } catch {
+    // unparseable HTML: no names from it
+  }
+  const websiteNode = jsonLdNodes(html).find((n) => {
+    const types = Array.isArray(n['@type']) ? n['@type'] : [n['@type']];
+    return types.includes('WebSite') && typeof n.name === 'string' && n.name.trim();
+  });
+  if (websiteNode) out.websiteName = (websiteNode.name as string).trim();
+  return out;
 }
