@@ -13,7 +13,7 @@ import {
   stripHtmlTags,
 } from '../extraction-sanitisers';
 import { THIN_PAGE_CHARS, buildCorpus, isGroundedAddress, isGroundedColor, isGroundedEmail, isGroundedPhone, isGroundedText } from '../grounding';
-import { cleanPageTitle, isRealPageUrl, keyPageTitle } from '../key-pages';
+import { cleanPageTitle, genericTitles, isRealPageUrl, keyPageTitle } from '../key-pages';
 import { parse as parseHtml } from 'node-html-parser';
 import { ScanError, classifyFetchFailure, classifyFirecrawlFailureBody, classifyFirecrawlHttp } from '../scan-errors';
 
@@ -845,11 +845,12 @@ cms_platform per the schema.`,
 
     // Build key pages list
     const listedPages = new Set(keyPages.map((k) => pageKey(k.url)));
+    const genericPageTitles = genericTitles(pageTitle, mapTitles.values());
     for (const url of urlsToScrape.slice(1, 8)) {
       try {
         if (!isRealPageUrl(url) || listedPages.has(pageKey(url))) continue;
         listedPages.add(pageKey(url));
-        keyPages.push({ url, title: keyPageTitle(url, mapTitles.get(url)), reason: 'High-signal page' });
+        keyPages.push({ url, title: keyPageTitle(url, mapTitles.get(url), genericPageTitles), reason: 'High-signal page' });
       } catch { /* skip */ }
     }
 
