@@ -83,6 +83,7 @@ export interface OnboardingAnswer {
   answers: Record<string, unknown>;
   completed: boolean;
   updated_at: string;
+  answer_sources?: Record<string, string>;
 }
 
 export interface Client {
@@ -209,7 +210,8 @@ export async function upsertAnswer(
   stepKey: string,
   answers: Record<string, unknown>,
   completed: boolean,
-  source?: 'onboarding_save' | 'onboarding_submit' | 'session_created'
+  source?: 'onboarding_save' | 'onboarding_submit' | 'session_created',
+  answerSources?: Record<string, string>
 ): Promise<OnboardingAnswer | null> {
   const supabase = createServiceRoleClient(
     source ? { 'x-clixsy-brief-source': source } : undefined
@@ -223,6 +225,7 @@ export async function upsertAnswer(
         step_key: stepKey,
         answers,
         completed,
+        ...(answerSources ? { answer_sources: answerSources } : {}),
         updated_at: new Date().toISOString(),
       },
       {
@@ -278,6 +281,7 @@ export interface OnboardingAnswerDraft {
   answers: Record<string, unknown>;
   /** The stored answers of this step when the client started editing it, if known. */
   base: Record<string, unknown> | null;
+  answer_sources: Record<string, string>;
   updated_at: string;
 }
 
@@ -288,7 +292,7 @@ export async function getSessionDrafts(sessionId: string): Promise<OnboardingAns
   const supabase = createServiceRoleClient();
   const { data, error } = await supabase
     .from('onboarding_answer_drafts')
-    .select('session_id, step_key, answers, updated_at')
+    .select('session_id, step_key, answers, answer_sources, updated_at')
     .eq('session_id', sessionId);
   if (error) throw new Error(`drafts read failed: ${error.message}`);
   return (data || []).map((row) => {
@@ -298,6 +302,7 @@ export async function getSessionDrafts(sessionId: string): Promise<OnboardingAns
       step_key: row.step_key as string,
       answers,
       base: base && typeof base === 'object' && !Array.isArray(base) ? (base as Record<string, unknown>) : null,
+      answer_sources: (row.answer_sources || {}) as Record<string, string>,
       updated_at: row.updated_at as string,
     };
   });
@@ -308,12 +313,13 @@ export async function upsertDraft(
   stepKey: string,
   answers: Record<string, unknown>,
   base?: Record<string, unknown> | null,
+  answerSources?: Record<string, string>,
 ): Promise<boolean> {
   const supabase = createServiceRoleClient();
   const { error } = await supabase
     .from('onboarding_answer_drafts')
     .upsert(
-      { session_id: sessionId, step_key: stepKey, answers: base ? { ...answers, [DRAFT_BASE_KEY]: base } : answers, updated_at: new Date().toISOString() },
+      { session_id: sessionId, step_key: stepKey, answers: base ? { ...answers, [DRAFT_BASE_KEY]: base } : answers, ...(answerSources ? { answer_sources: answerSources } : {}), updated_at: new Date().toISOString() },
       { onConflict: 'session_id,step_key' },
     );
   if (error) {

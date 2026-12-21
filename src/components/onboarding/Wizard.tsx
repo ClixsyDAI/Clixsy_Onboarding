@@ -174,6 +174,13 @@ export default function Wizard({
     Object.fromEntries(Object.entries(initialAnswers).map(([key, value]) => [key, stableStringify(value.answers)])),
   );
   const [changesReceived, setChangesReceived] = useState(false);
+  // Save only on client intent: a step is dirty once the client changes one of
+  // its fields; effects that fill state (scan prefill, seeds, copies) never set it.
+  const dirtyStepsRef = useRef<Set<string>>(new Set());
+  const typedFieldsRef = useRef<Record<string, Set<string>>>({});
+  // Values the scan filled in that the client has not edited or saved yet.
+  const suggestedRef = useRef<Record<string, Set<string>>>({});
+  const [, setSuggestedVersion] = useState(0);
 
   // -----------------------------------------------------------
   // Phase 3 followup: client-side analyze state machine.
@@ -255,6 +262,7 @@ export default function Wizard({
 
   const currentStep = steps[currentStepIndex];
   const stepAnswers = answers[currentStep?.key] || {};
+  const suggestedFields = new Set(suggestedRef.current[currentStep?.key] ?? []);
 
   // Derive personalized names for interstitial messages
   const contactFirstName = useMemo(() => {
@@ -307,6 +315,8 @@ export default function Wizard({
               ...updated[stepKey],
               [fieldKey]: entry.suggested_value,
             };
+            (suggestedRef.current[stepKey] ??= new Set()).add(fieldKey);
+            typedFieldsRef.current[stepKey]?.delete(fieldKey);
             if (fieldKey === 'primary_color' || fieldKey === 'secondary_color') {
               brandColorAutofilled = true;
             }
@@ -327,12 +337,14 @@ export default function Wizard({
               ...updated[step.key],
               knows_brand_colors: 'no',
             };
+            (suggestedRef.current[step.key] ??= new Set()).add('knows_brand_colors');
           }
           break;
         }
       }
       return updated;
     });
+    setSuggestedVersion((v) => v + 1);
   }, [siteIntelligence, steps]);
 
   // -----------------------------------------------------------
@@ -564,7 +576,14 @@ export default function Wizard({
         const resp = await fetch('/api/public/onboarding/save-step', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token, stepKey, stepIndex, answers: merged, completed: false }),
+          body: JSON.stringify({
+            token,
+            stepKey,
+            stepIndex,
+            answers: merged,
+            completed: false,
+            answerSources: { wordpress_access_status: 'typed', gsc_access_status: 'typed' },
+          }),
         });
         if (!resp.ok) {
           saved = false;
@@ -650,6 +669,10 @@ export default function Wizard({
 
   // Handle field change
   const handleFieldChange = useCallback((name: string, value: unknown) => {
+    const stepKey = currentStep.key;
+    dirtyStepsRef.current.add(stepKey);
+    (typedFieldsRef.current[stepKey] ??= new Set()).add(name);
+    if (suggestedRef.current[stepKey]?.delete(name)) setSuggestedVersion((v) => v + 1);
     setAnswers((prev) => ({
       ...prev,
       [currentStep.key]: {
@@ -682,12 +705,28 @@ export default function Wizard({
   };
 
   // Save step to server
-  const saveStep = async (completed: boolean): Promise<boolean> => {
+  // `explicit` is true when the client pressed Next, Save or Submit: that accepts
+  // the scan's suggestions on the step. A save caused by a field change or by
+  // leaving the step saves only what the client has not left as a suggestion.
+  const saveStep = async (completed: boolean, explicit = false): Promise<boolean> => {
     const savedKey = currentStep.key;
-    const savedJson = stableStringify(stepAnswers);
+    const suggested = suggestedRef.current[savedKey];
+    const savedAnswers =
+      explicit || !suggested?.size
+        ? stepAnswers
+        : Object.fromEntries(Object.entries(stepAnswers).filter(([field]) => !suggested.has(field)));
+    const savedJson = stableStringify(savedAnswers);
     if (editMode && persistedRef.current[savedKey] === savedJson) {
       return true;
     }
+    const typed = typedFieldsRef.current[savedKey];
+    const answerSources: Record<string, 'typed' | 'accepted_prefill'> = {};
+    for (const field of Object.keys(savedAnswers)) {
+      if (typed?.has(field)) answerSources[field] = 'typed';
+      else if (suggested?.has(field)) answerSources[field] = 'accepted_prefill';
+    }
+    const wasDirty = dirtyStepsRef.current.delete(savedKey);
+    pendingSaveRef.current = false;
     setIsSaving(true);
     setSaveError(null);
 
@@ -703,8 +742,9 @@ export default function Wizard({
           token,
           stepKey: currentStep.key,
           stepIndex: currentStepIndex,
-          answers: stepAnswers,
+          answers: savedAnswers,
           completed,
+          answerSources,
         }),
       });
 
@@ -722,9 +762,14 @@ export default function Wizard({
       }
 
       persistedRef.current[savedKey] = savedJson;
+      if (explicit && suggestedRef.current[savedKey]?.size) {
+        suggestedRef.current[savedKey] = new Set();
+        setSuggestedVersion((v) => v + 1);
+      }
       setLastSaved(new Date());
       return true;
     } catch (error) {
+      if (wasDirty) dirtyStepsRef.current.add(savedKey);
       setSaveError(error instanceof Error ? error.message : 'Failed to save. Please try again.');
       return false;
     } finally {
@@ -798,7 +843,7 @@ export default function Wizard({
     }
 
     // Save with completed = true
-    const saved = await saveStep(true);
+    const saved = await saveStep(true, true);
 
     if (!saved) {
       return;
@@ -822,6 +867,9 @@ export default function Wizard({
   // Handle previous step (simple fade, no interstitial)
   const handlePrevious = () => {
     if (currentStepIndex > 0 && !transitioning) {
+      if (dirtyStepsRef.current.has(currentStep.key) && !currentStep.isReviewStep && currentStep.key !== 'submit') {
+        saveStep(completedStepsState.includes(currentStep.key));
+      }
       setErrors({});
       setContentVisible(false);
       setTimeout(() => {
@@ -834,7 +882,7 @@ export default function Wizard({
 
   // Handle save and exit
   const handleSaveAndExit = async () => {
-    await saveStep(false);
+    await saveStep(false, true);
     // Could redirect to a "saved" page or show a message
   };
 
@@ -857,7 +905,7 @@ export default function Wizard({
     }
 
     // Save final step first
-    const saved = await saveStep(true);
+    const saved = await saveStep(true, true);
 
     if (!saved) {
       return;
@@ -896,7 +944,7 @@ export default function Wizard({
   const pendingSaveRef = useRef(false);
 
   useEffect(() => {
-    // Mark that we have pending changes
+    if (!dirtyStepsRef.current.has(currentStep.key)) return;
     pendingSaveRef.current = true;
 
     const timeout = setTimeout(() => {
@@ -940,6 +988,7 @@ export default function Wizard({
     lastNavClickRef.current = now;
 
     const shouldSave =
+      dirtyStepsRef.current.has(currentStep.key) &&
       Object.keys(stepAnswers).length > 0 && !currentStep.isReviewStep && currentStep.key !== 'submit';
     const isAlreadyCompleted = completedStepsState.includes(currentStep.key);
 
@@ -1424,6 +1473,7 @@ export default function Wizard({
                 onFieldBlur={handleFieldBlur}
                 questionOverrides={siteIntelligence?.question_overrides}
                 prefillMap={siteIntelligence?.prefill_map}
+                suggestedFields={suggestedFields}
                 vertical={vertical}
               />
             )}
