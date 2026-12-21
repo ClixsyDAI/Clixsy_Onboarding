@@ -17,7 +17,7 @@ delete process.env.PAGESPEED_API_KEY;
 
 import { promises as dns } from 'node:dns';
 import { NextRequest } from 'next/server';
-import { isRealPageUrl, keyPageTitle, realKeyPages, titleFromPath } from './key-pages';
+import { genericTitles, isRealPageUrl, keyPageTitle, realKeyPages, titleFromPath } from './key-pages';
 import { isGroundedColor } from './grounding';
 import { FirecrawlProvider } from './providers/firecrawl';
 import { buildPrefillMap } from './field-mapping';
@@ -92,6 +92,17 @@ async function main() {
       assert(titleFromPath('https://x.com/contact.html') === 'Contact', 'title from the path drops the extension');
       assert(keyPageTitle('https://x.com/about-us/', 'About Our Firm | Cellino Law') === 'About Our Firm', "the page's own title wins, trimmed at the separator");
       assert(keyPageTitle('https://x.com/about-us/', undefined) === 'About Us', 'no own title: cleaned path name');
+      const mw = 'https://www.855mikewins.com';
+      assert(!isRealPageUrl(`${mw}/like-a-good-neighbor-what-to-do-about-it.md`), 'a .md URL (served as text/markdown) is not a page');
+      assert(['markdown', 'rst', 'yml', 'yaml', 'log', 'sql'].every((e) => !isRealPageUrl(`${mw}/x.${e}`)), 'text and markup file extensions are not pages');
+      const generic = genericTitles('Michigan Personal Injury Attorney | 855-Mike-Wins', [
+        'Michigan Personal Injury Attorney', 'Michigan Personal Injury Attorney', 'www.855mikewins.com', '855mikewins.com', 'Kelly Casper Vogiatzis | 855-Mike-Wins',
+      ]);
+      assert(keyPageTitle(`${mw}/meet-your-team/kevin-roberts`, '855mikewins.com', generic) === 'Kevin Roberts', 'a hostname-only title falls back to the path name');
+      assert(keyPageTitle(`${mw}/x`, 'www.855mikewins.com', generic) === 'X', 'a www hostname title falls back to the path name');
+      assert(keyPageTitle(`${mw}/meet-your-team/kelly-vogiatzis`, 'Michigan Personal Injury Attorney', generic) === 'Kelly Vogiatzis', "the site's generic title falls back to the path name");
+      assert(keyPageTitle(`${mw}/meet-your-team/kelly-vogiatzis`, 'Kelly Casper Vogiatzis | 855-Mike-Wins', generic) === 'Kelly Casper Vogiatzis', "a page's own distinct title is kept");
+      assert(keyPageTitle(`${mw}/`, 'Michigan Personal Injury Attorney', generic) === 'Michigan Personal Injury Attorney', 'the homepage keeps its own title');
       const cleaned = realKeyPages([
         { url: 'https://x.com/styles.css', title: 'Styles.Css' }, { url: 'https://x.com/about', title: 'About' },
         { url: 'https://x.com/about/', title: 'About again' }, { url: 'https://x.com/cdn-cgi/trace', title: 'Trace' },

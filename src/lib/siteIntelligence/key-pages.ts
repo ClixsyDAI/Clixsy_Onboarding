@@ -8,6 +8,7 @@ const ASSET_EXTENSIONS = new Set([
   'css', 'js', 'mjs', 'cjs', 'map', 'xml', 'json', 'jsonld', 'txt', 'csv', 'rss', 'atom', 'ics', 'webmanifest',
   'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'ico', 'bmp', 'tif', 'tiff',
   'woff', 'woff2', 'ttf', 'otf', 'eot',
+  'md', 'markdown', 'rst', 'yml', 'yaml', 'log', 'sql',
   'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'gz', 'mp3', 'mp4', 'mov', 'webm', 'wav',
 ]);
 
@@ -56,8 +57,27 @@ export function cleanPageTitle(raw: unknown): string | undefined {
   return first.length > 70 ? `${first.slice(0, 67).trimEnd()}...` : first;
 }
 
-export function keyPageTitle(url: string, ownTitle?: unknown): string {
-  return cleanPageTitle(ownTitle) ?? titleFromPath(url);
+const HOSTNAME_ONLY = /^(https?:\/\/)?([a-z0-9-]+\.)+[a-z]{2,}\/?$/i;
+
+/** Titles that appear on several pages, or on the homepage, are the site's generic title, not the page's own. */
+export function genericTitles(homepageTitle: unknown, mapTitles: Iterable<unknown>): Set<string> {
+  const generic = new Set<string>();
+  const home = cleanPageTitle(homepageTitle);
+  if (home) generic.add(home.toLowerCase());
+  const counts = new Map<string, number>();
+  for (const t of mapTitles) {
+    const c = cleanPageTitle(t)?.toLowerCase();
+    if (c) counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  for (const [t, n] of counts) if (n > 1) generic.add(t);
+  return generic;
+}
+
+export function keyPageTitle(url: string, ownTitle?: unknown, generic?: Set<string>): string {
+  const own = cleanPageTitle(ownTitle);
+  const atRoot = (() => { try { return new URL(url).pathname.replace(/\/+$/, '') === ''; } catch { return false; } })();
+  if (own && !HOSTNAME_ONLY.test(own) && (atRoot || !generic?.has(own.toLowerCase()))) return own;
+  return titleFromPath(url);
 }
 
 export function realKeyPages<T extends { url: string }>(pages: T[] | undefined | null): T[] {
