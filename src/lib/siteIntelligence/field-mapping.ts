@@ -51,8 +51,9 @@ const MAPPING_RULES: MappingRule[] = [
     step_key: 'business_overview',
     extract: (insights) => {
       if (!insights.contact_public?.address) return null;
+      const all = insights.contact_public.addresses;
       return {
-        value: insights.contact_public.address,
+        value: all && all.length > 1 ? all.join('\n') : insights.contact_public.address,
         confidence: 0.80,
         evidence: [{ source_url: '', excerpt: 'Address found on website' }],
       };

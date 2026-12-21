@@ -35,6 +35,7 @@ interface SiteIntelligenceData {
     performance_score?: number;
     accessibility_score?: number;
     seo_score?: number;
+    pagespeed_unavailable?: boolean;
   };
   prefill_count: number;
   autofill_count: number;
@@ -409,6 +410,13 @@ export default function SiteIntelligencePanel({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {metrics?.pagespeed_unavailable && metrics.performance_score === undefined && (
+          <div>
+            <h4 className="text-xs font-semibold text-[var(--muted)] uppercase mb-2">Quick Technical Snapshot</h4>
+            <p className="text-xs text-[var(--muted)]">PageSpeed scores unavailable for this scan. Google&apos;s PageSpeed service did not answer in time; re-run the analysis to try again.</p>
           </div>
         )}
 

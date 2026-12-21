@@ -10,7 +10,7 @@ import {
   attachPendingScanToSession,
   getSessionScanLink,
 } from '@/lib/siteIntelligence/analyze';
-import { isLikelyUrl } from '@/lib/onboarding/url-shape';
+import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
 
 // Allow up to 300 seconds (Vercel's platform max) for Firecrawl crawl
 // + LLM extraction + PageSpeed. Historical median for client sites is
@@ -42,15 +42,17 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    // URL-shape guard: the GHL webhook calls this for the auto-scan, so
-    // reject junk ("N/A"/"tbd"/bare words) before spending a scan. A
-    // valid website always has a dotted host.
-    if (!isLikelyUrl(websiteUrl)) {
+    // URL-shape guard, same normaliser and message as the client route: the
+    // GHL webhook calls this for the auto-scan, so reject junk ("N/A"/"tbd"/
+    // bare words) before spending a scan.
+    const scan = normaliseScanUrl(websiteUrl);
+    if (!scan.ok) {
       return NextResponse.json(
-        { error: 'websiteUrl is not a valid URL' },
+        { error: INVALID_ADDRESS_MESSAGE },
         { status: 400 }
       );
     }
+    const scanUrl = scan.url;
 
     // Dedup (mirrors the public route): when a sessionId is supplied and
     // it already has a reusable scan for the same URL — completed or
@@ -59,7 +61,7 @@ export async function POST(request: NextRequest) {
     // double-charging the same session.
     const priorLinkedId = sessionId ? await getSessionScanLink(sessionId) : null;
     if (sessionId) {
-      const reuse = await findReusableScan(priorLinkedId, websiteUrl);
+      const reuse = await findReusableScan(priorLinkedId, scanUrl);
       if (reuse) {
         return NextResponse.json({
           success: true,
@@ -71,7 +73,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Create the record
-    const recordId = await createSiteIntelligenceRecord(websiteUrl);
+    const recordId = await createSiteIntelligenceRecord(scanUrl);
 
     // Make the in-flight scan discoverable to the session so a reload or
     // a public "Analyze my site" click resumes/dedups it rather than

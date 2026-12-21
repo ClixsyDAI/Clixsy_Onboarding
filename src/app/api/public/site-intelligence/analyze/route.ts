@@ -58,7 +58,7 @@ import {
   UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
-import { normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
+import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
 
 // Same Vercel platform max as the admin route — see the comment in
 // src/app/api/admin/site-intelligence/analyze/route.ts for the
@@ -255,7 +255,7 @@ export async function POST(request: NextRequest) {
     const scan = normaliseScanUrl(websiteUrl);
     if (!scan.ok) {
       return NextResponse.json(
-        { error: 'Please enter a valid website address (for example example.com), or continue manually.' },
+        { error: INVALID_ADDRESS_MESSAGE },
         { status: 400 }
       );
     }

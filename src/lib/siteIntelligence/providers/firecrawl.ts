@@ -12,7 +12,8 @@ import {
   passesServiceHygiene,
   stripHtmlTags,
 } from '../extraction-sanitisers';
-import { THIN_PAGE_CHARS, buildCorpus, isGroundedAddress, isGroundedEmail, isGroundedPhone, isGroundedText } from '../grounding';
+import { THIN_PAGE_CHARS, buildCorpus, isGroundedAddress, isGroundedColor, isGroundedEmail, isGroundedPhone, isGroundedText } from '../grounding';
+import { cleanPageTitle, isRealPageUrl, keyPageTitle } from '../key-pages';
 import { parse as parseHtml } from 'node-html-parser';
 import { ScanError, classifyFetchFailure, classifyFirecrawlFailureBody, classifyFirecrawlHttp } from '../scan-errors';
 
@@ -123,6 +124,16 @@ export function buildPageScrapeBody(url: string): Record<string, unknown> {
 }
 
 /** v2 map `links` are objects ({ url, title, description }); v1 returned strings. */
+export function parseMapTitles(links: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!Array.isArray(links)) return out;
+  for (const l of links) {
+    const { url, title } = (l ?? {}) as { url?: unknown; title?: unknown };
+    if (typeof url === 'string' && typeof title === 'string' && title.trim()) out.set(url, title);
+  }
+  return out;
+}
+
 export function parseMapLinks(links: unknown): string[] {
   if (!Array.isArray(links)) return [];
   const out: string[] = [];
@@ -166,6 +177,13 @@ async function firecrawlFetch(
   }
 }
 
+/** The main address leads the list; every other office follows once, in the order the page gave them. */
+function addressesMainFirst(main: string | undefined, offices: string[]): string[] {
+  const norm = (a: string) => a.replace(/\s+/g, ' ').trim().toLowerCase();
+  const first = main ? offices.find((o) => norm(o).startsWith(norm(main)) || norm(main).startsWith(norm(o))) ?? main : undefined;
+  return first ? [first, ...offices.filter((o) => o !== first)] : offices;
+}
+
 function prioritizeUrls(urls: string[], baseUrl: string): string[] {
   const domain = extractDomain(baseUrl);
   const scored: { url: string; score: number }[] = [];
@@ -175,6 +193,7 @@ function prioritizeUrls(urls: string[], baseUrl: string): string[] {
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       if (parsed.username || parsed.password) continue;
       if (parsed.hostname !== domain) continue;
+      if (!isRealPageUrl(url)) continue;
       const path = parsed.pathname.toLowerCase().replace(/\/$/, '');
       let score = 100;
       for (let i = 0; i < PRIORITY_PATTERNS.length; i++) {
@@ -349,6 +368,7 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     let phone: string | undefined;
     let email: string | undefined;
     let address: string | undefined;
+    let officeAddresses: string[] = [];
     let cmsDetected: string | undefined;
 
     const host = extractDomain(websiteUrl);
@@ -359,9 +379,11 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     // homepage scrape (it only matters for step 4); a failure here is not
     // fatal, the homepage scrape reports the real cause if the scanner is down.
     let urlsToScrape: string[] = [websiteUrl];
+    let mapTitles = new Map<string, string>();
     const mapDone = firecrawlFetch('/map', buildMapBody(websiteUrl), FIRECRAWL_LIMITS.mapMs, host)
       .then((raw) => {
         const links = parseMapLinks((raw as { links?: unknown }).links);
+        mapTitles = parseMapTitles((raw as { links?: unknown }).links);
         if (links.length) {
           urlsToScrape = prioritizeUrls(links, websiteUrl);
           console.log(`[Firecrawl] /map found ${links.length} URLs, selected ${urlsToScrape.length}`);
@@ -432,7 +454,7 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
           }
           if (metadata.ogImage && typeof metadata.ogImage === 'string') logoUrl = metadata.ogImage;
           if (metadata.sourceURL && typeof metadata.sourceURL === 'string') {
-            keyPages.push({ url: metadata.sourceURL, title: pageTitle || 'Homepage', reason: 'Homepage' });
+            keyPages.push({ url: metadata.sourceURL, title: cleanPageTitle(pageTitle) ?? 'Homepage', reason: 'Homepage' });
           }
           // Stage 10 / Fix 1: og:site_name is the meta tag operators
           // actually populate with the short brand label (vs <title>
@@ -616,6 +638,12 @@ cms_platform per the schema.`,
               description:
                 "The business's physical street address, from the contact page, footer, or schema markup.",
             },
+            office_addresses: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'Every distinct street address of the business\'s offices or locations that the site lists, one full address per entry (street, city, state, ZIP), at most 20. Only addresses written on the site. Empty when the site lists none.',
+            },
             brand_colors: {
               type: 'array',
               items: { type: 'string' },
@@ -700,8 +728,25 @@ cms_platform per the schema.`,
         if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, corpus))) phone = d.phone;
         if (d.email && typeof d.email === 'string' && grounded('email', isGroundedEmail(d.email, corpus))) email = d.email;
         if (d.address && typeof d.address === 'string' && grounded('address', isGroundedAddress(d.address, corpus))) address = d.address;
+        if (Array.isArray(d.office_addresses)) {
+          const seen = new Set<string>();
+          for (const a of d.office_addresses) {
+            if (typeof a !== 'string') continue;
+            const line = a.replace(/\s+/g, ' ').trim();
+            const key = line.toLowerCase();
+            if (line.length < 8 || line.length > 200 || seen.has(key)) continue;
+            if (!grounded('office_address', isGroundedAddress(line, corpus))) continue;
+            seen.add(key);
+            officeAddresses.push(line);
+          }
+          officeAddresses = officeAddresses.slice(0, 20);
+        }
         if (dropped.length) console.log(`[Firecrawl] dropped extracted values not found on the page: ${dropped.join(',')}`);
-        if (Array.isArray(d.brand_colors)) for (const c of d.brand_colors) { if (typeof c === 'string') colors.push(c); }
+        if (Array.isArray(d.brand_colors)) {
+          for (const c of d.brand_colors) {
+            if (typeof c === 'string' && grounded('brand_color', isGroundedColor(c, corpus))) colors.push(c);
+          }
+        }
         if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string') fonts.push(f); }
 
         evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /scrape json format` });
@@ -787,10 +832,8 @@ cms_platform per the schema.`,
     // Build key pages list
     for (const url of urlsToScrape.slice(1, 8)) {
       try {
-        const path = new URL(url).pathname;
-        const pageName = path.split('/').filter(Boolean).pop() || 'page';
-        const title = pageName.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-        keyPages.push({ url, title, reason: 'High-signal page' });
+        if (!isRealPageUrl(url)) continue;
+        keyPages.push({ url, title: keyPageTitle(url, mapTitles.get(url)), reason: 'High-signal page' });
       } catch { /* skip */ }
     }
 
@@ -923,7 +966,9 @@ cms_platform per the schema.`,
         secondary_services: secondaryServices,
         primary_locations: primaryLocations,
         secondary_locations: secondaryLocations,
-        contact_public: (phone || email || address) ? { phone, email, address } : undefined,
+        contact_public: (phone || email || address)
+          ? { phone, email, address, ...(officeAddresses.length > 1 ? { addresses: addressesMainFirst(address, officeAddresses) } : {}) }
+          : undefined,
         social_links: socialLinks,
         key_pages: keyPages,
       },

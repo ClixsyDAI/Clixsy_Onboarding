@@ -16,6 +16,10 @@ export type NormalisedScanUrl =
   | { ok: true; url: string; host: string }
   | { ok: false; reason: 'empty' | 'whitespace' | 'scheme' | 'host' };
 
+/** The 400 message both analyze routes return for an address that is not a website. */
+export const INVALID_ADDRESS_MESSAGE =
+  'Please enter a valid website address (for example example.com), or continue manually.';
+
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 export function normaliseScanUrl(input: string | null | undefined): NormalisedScanUrl {
