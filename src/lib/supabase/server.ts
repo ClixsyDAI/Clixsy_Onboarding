@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { DRAFT_BASE_KEY } from '@/lib/onboarding/merge-draft';
 
 // Server-side Supabase client with service role for bypassing RLS
 // ONLY use this on the server side for public token-based access
@@ -273,6 +274,8 @@ export interface OnboardingAnswerDraft {
   session_id: string;
   step_key: string;
   answers: Record<string, unknown>;
+  /** The stored answers of this step when the client started editing it, if known. */
+  base: Record<string, unknown> | null;
   updated_at: string;
 }
 
@@ -286,19 +289,29 @@ export async function getSessionDrafts(sessionId: string): Promise<OnboardingAns
     .select('session_id, step_key, answers, updated_at')
     .eq('session_id', sessionId);
   if (error) throw new Error(`drafts read failed: ${error.message}`);
-  return (data || []) as OnboardingAnswerDraft[];
+  return (data || []).map((row) => {
+    const { [DRAFT_BASE_KEY]: base, ...answers } = (row.answers || {}) as Record<string, unknown>;
+    return {
+      session_id: row.session_id as string,
+      step_key: row.step_key as string,
+      answers,
+      base: base && typeof base === 'object' && !Array.isArray(base) ? (base as Record<string, unknown>) : null,
+      updated_at: row.updated_at as string,
+    };
+  });
 }
 
 export async function upsertDraft(
   sessionId: string,
   stepKey: string,
   answers: Record<string, unknown>,
+  base?: Record<string, unknown> | null,
 ): Promise<boolean> {
   const supabase = createServiceRoleClient();
   const { error } = await supabase
     .from('onboarding_answer_drafts')
     .upsert(
-      { session_id: sessionId, step_key: stepKey, answers, updated_at: new Date().toISOString() },
+      { session_id: sessionId, step_key: stepKey, answers: base ? { ...answers, [DRAFT_BASE_KEY]: base } : answers, updated_at: new Date().toISOString() },
       { onConflict: 'session_id,step_key' },
     );
   if (error) {

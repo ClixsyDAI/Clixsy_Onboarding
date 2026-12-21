@@ -11,6 +11,7 @@ import {
 import { validateStepDataForVersion } from '@/lib/onboarding/flow-version';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { diffAnswers, type AnswerSet } from '@/lib/onboarding/answer-diff';
+import { mergeStepDraft, type FieldConflict } from '@/lib/onboarding/merge-draft';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
 import type { VerticalId } from '@/lib/onboarding/steps';
@@ -104,12 +105,21 @@ export async function POST(request: NextRequest) {
       before[r.step_key] = r.answers;
     });
     const after: AnswerSet = { ...before };
+    const merges = new Map<string, Record<string, unknown>>();
+    const conflicts: (FieldConflict & { path: string })[] = [];
     drafts.forEach((d) => {
-      after[d.step_key] = d.answers;
+      const { merged, conflicts: stepConflicts } = mergeStepDraft(
+        (before[d.step_key] as Record<string, unknown> | undefined) ?? {},
+        d.answers,
+        d.base,
+      );
+      merges.set(d.step_key, merged);
+      after[d.step_key] = merged;
+      stepConflicts.forEach((c) => conflicts.push({ ...c, path: `${d.step_key}.${c.field}` }));
     });
 
     for (const draft of drafts) {
-      const saved = await upsertAnswer(session.id, draft.step_key, draft.answers, true, 'onboarding_submit');
+      const saved = await upsertAnswer(session.id, draft.step_key, merges.get(draft.step_key)!, true, 'onboarding_submit');
       if (!saved) {
         return NextResponse.json({ error: 'Failed to save your changes' }, { status: 500 });
       }
@@ -148,6 +158,10 @@ export async function POST(request: NextRequest) {
     );
     if (identityChanges.length > 0) {
       await logIdentityChange(session, version, identityChanges);
+    }
+
+    if (conflicts.length > 0) {
+      await logFieldConflicts(session, version, conflicts);
     }
 
     return NextResponse.json({
@@ -200,6 +214,50 @@ async function logIdentityChange(
           before: c.before,
           after: c.after,
         })),
+      },
+    });
+    if (error) throw new Error(error.message);
+  } catch (err) {
+    console.error(
+      `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log session_id=${session.id} message=${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+// One admin_activity_log row per resubmission that overwrote a staff edit,
+// listing each field both sides changed. Never fails the resubmission.
+async function logFieldConflicts(
+  session: { id: string; client_id: string },
+  version: number | null,
+  conflicts: { path: string; base: unknown; staff: unknown; client: unknown }[],
+): Promise<void> {
+  try {
+    const supabase = createServiceRoleClient();
+    const { data: client } = await supabase
+      .from('clients')
+      .select('workbook_id, client_name')
+      .eq('id', session.client_id)
+      .maybeSingle();
+    const workbookId = (client?.workbook_id as string | null | undefined) ?? null;
+    const { error } = await supabase.from('admin_activity_log').insert({
+      actor_email: null,
+      actor_role: null,
+      action: 'onboarding.resubmit_field_conflict',
+      target_type: 'client',
+      target_workbook_id: workbookId,
+      target_name: (client?.client_name as string | null | undefined) ?? null,
+      result: 'ok',
+      correlation_id: null,
+      ip_address: null,
+      detail: {
+        actor: 'onboarding_resubmit',
+        session_id: session.id,
+        version,
+        test: isTestWorkbookId(workbookId),
+        note: 'Staff and the client both changed these fields. The client resubmitted, so the client value was kept; review it.',
+        fields: conflicts.map((c) => ({ path: c.path, base: c.base, staff: c.staff, client: c.client })),
       },
     });
     if (error) throw new Error(error.message);

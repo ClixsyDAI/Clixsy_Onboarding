@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSessionByToken, upsertAnswer, upsertDraft, updateSessionStep, recordAuditEvent } from '@/lib/supabase/server';
+import { getSessionByToken, getSessionAnswers, getSessionDrafts, upsertAnswer, upsertDraft, updateSessionStep, recordAuditEvent } from '@/lib/supabase/server';
 import { validateStepDataForVersion, getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { normaliseSeoTargetingAnswers } from '@/lib/onboarding/gbp-normalise';
@@ -86,7 +86,12 @@ export async function POST(request: NextRequest) {
 
     if (isEditAfterSubmit) {
       // Never onboarding_answers, status or current_step.
-      const savedDraft = await upsertDraft(session.id, stepKey, effectiveAnswers);
+      const [storedRows, existingDrafts] = await Promise.all([getSessionAnswers(session.id), getSessionDrafts(session.id)]);
+      const base =
+        existingDrafts.find((d) => d.step_key === stepKey)?.base ??
+        (storedRows.find((r) => r.step_key === stepKey)?.answers as Record<string, unknown> | undefined) ??
+        {};
+      const savedDraft = await upsertDraft(session.id, stepKey, effectiveAnswers, base);
       if (!savedDraft) {
         return NextResponse.json(
           { error: 'Failed to save answers' },
