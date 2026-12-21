@@ -105,6 +105,7 @@ export async function POST(request: NextRequest) {
       before[r.step_key] = r.answers;
     });
     const after: AnswerSet = { ...before };
+    const lastSubmission = await getLastSubmissionSnapshot(session.id);
     const merges = new Map<string, Record<string, unknown>>();
     const conflicts: (FieldConflict & { path: string })[] = [];
     drafts.forEach((d) => {
@@ -112,6 +113,7 @@ export async function POST(request: NextRequest) {
         (before[d.step_key] as Record<string, unknown> | undefined) ?? {},
         d.answers,
         d.base,
+        lastSubmission ? ((lastSubmission[d.step_key] as Record<string, unknown> | undefined) ?? {}) : null,
       );
       merges.set(d.step_key, merged);
       after[d.step_key] = merged;
@@ -173,6 +175,25 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('Error resubmitting session:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
+}
+
+// The answers as of the client's last submission, or null when they cannot be
+// read (conflict detection then falls back to the draft's own starting point).
+async function getLastSubmissionSnapshot(sessionId: string): Promise<AnswerSet | null> {
+  try {
+    const { data, error } = await createServiceRoleClient()
+      .from('onboarding_versions')
+      .select('version, snapshot')
+      .eq('session_id', sessionId)
+      .eq('kind', 'submission')
+      .order('version', { ascending: false })
+      .limit(1);
+    if (error || !data || data.length === 0) return null;
+    const latest = [...data].sort((a, b) => Number(b.version) - Number(a.version))[0];
+    return (latest.snapshot as AnswerSet | null) ?? null;
+  } catch {
+    return null;
   }
 }
 
