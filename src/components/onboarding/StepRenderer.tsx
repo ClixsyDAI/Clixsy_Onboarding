@@ -35,6 +35,8 @@ interface StepRendererProps {
   onFieldBlur?: (name: string) => void;
   questionOverrides?: Record<string, QuestionOverride> | null;
   prefillMap?: Record<string, PrefillEntry> | null;
+  /** Fields holding a value the scan filled in that the client has not edited or saved yet. */
+  suggestedFields?: Set<string>;
   /**
    * Stage 9: drives `verticalIn` (gated visibility) + `labelByVertical`
    * (per-vertical copy) + `helpTextByVertical`. Defaulted at the call
@@ -470,7 +472,7 @@ function resolveDynamicOptions(
   return selected.map((v) => ({ value: v, label: labelLookup.get(v) ?? v }));
 }
 
-export default function StepRenderer({ step, values, errors, onChange, onFieldBlur, questionOverrides, prefillMap, vertical }: StepRendererProps) {
+export default function StepRenderer({ step, values, errors, onChange, onFieldBlur, questionOverrides, prefillMap, suggestedFields, vertical }: StepRendererProps) {
   // Track dismissed confirmations so we show original field if user says "No"
   const [dismissedOverrides, setDismissedOverrides] = useState<Set<string>>(new Set());
 
@@ -1004,6 +1006,9 @@ export default function StepRenderer({ step, values, errors, onChange, onFieldBl
                   {field.required && <span className="text-[var(--red)] ml-1">*</span>}
                 </label>
                 {renderField(field)}
+                {suggestedFields?.has(field.name) && (
+                  <p className="mt-1 text-xs text-[var(--muted)]" data-suggestion={field.name}>Suggested from your website</p>
+                )}
                 {(override?.help_override || helpTextFor(field)) && (
                   <p className="mt-1 text-xs text-[var(--muted)]">{override?.help_override || helpTextFor(field)}</p>
                 )}

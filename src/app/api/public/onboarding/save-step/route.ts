@@ -3,11 +3,12 @@ import { getSessionByToken, getSessionAnswers, getSessionDrafts, upsertAnswer, u
 import { validateStepDataForVersion, getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { normaliseSeoTargetingAnswers } from '@/lib/onboarding/gbp-normalise';
+import { sourcesForSave } from '@/lib/onboarding/answer-sources';
 
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const { token, stepKey, stepIndex, answers, completed } = body;
+    const { token, stepKey, stepIndex, answers, completed, answerSources } = body;
 
     // Validate required fields
     if (!token || !stepKey || typeof stepIndex !== 'number' || !answers) {
@@ -91,7 +92,16 @@ export async function POST(request: NextRequest) {
         existingDrafts.find((d) => d.step_key === stepKey)?.base ??
         (storedRows.find((r) => r.step_key === stepKey)?.answers as Record<string, unknown> | undefined) ??
         {};
-      const savedDraft = await upsertDraft(session.id, stepKey, effectiveAnswers, base);
+      const storedSources =
+        existingDrafts.find((d) => d.step_key === stepKey)?.answer_sources ??
+        storedRows.find((r) => r.step_key === stepKey)?.answer_sources;
+      const savedDraft = await upsertDraft(
+        session.id,
+        stepKey,
+        effectiveAnswers,
+        base,
+        sourcesForSave(storedSources, answerSources, effectiveAnswers, isAmBypass),
+      );
       if (!savedDraft) {
         return NextResponse.json(
           { error: 'Failed to save answers' },
@@ -106,7 +116,15 @@ export async function POST(request: NextRequest) {
     }
 
     // Upsert the answer
-    const savedAnswer = await upsertAnswer(session.id, stepKey, effectiveAnswers, completed || false, 'onboarding_save');
+    const storedRows = await getSessionAnswers(session.id);
+    const savedAnswer = await upsertAnswer(
+      session.id,
+      stepKey,
+      effectiveAnswers,
+      completed || false,
+      'onboarding_save',
+      sourcesForSave(storedRows.find((r) => r.step_key === stepKey)?.answer_sources, answerSources, effectiveAnswers, isAmBypass),
+    );
 
     if (!savedAnswer) {
       return NextResponse.json(

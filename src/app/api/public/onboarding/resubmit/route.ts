@@ -12,6 +12,7 @@ import { validateStepDataForVersion } from '@/lib/onboarding/flow-version';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { diffAnswers, type AnswerSet } from '@/lib/onboarding/answer-diff';
 import { mergeStepDraft, type FieldConflict } from '@/lib/onboarding/merge-draft';
+import { sourcesForResubmit } from '@/lib/onboarding/answer-sources';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
 import type { VerticalId } from '@/lib/onboarding/steps';
@@ -121,7 +122,20 @@ export async function POST(request: NextRequest) {
     });
 
     for (const draft of drafts) {
-      const saved = await upsertAnswer(session.id, draft.step_key, merges.get(draft.step_key)!, true, 'onboarding_submit');
+      const mergedAnswers = merges.get(draft.step_key)!;
+      const saved = await upsertAnswer(
+        session.id,
+        draft.step_key,
+        mergedAnswers,
+        true,
+        'onboarding_submit',
+        sourcesForResubmit(
+          rows.find((r) => r.step_key === draft.step_key)?.answer_sources,
+          draft.answer_sources,
+          draft.answers,
+          mergedAnswers,
+        ),
+      );
       if (!saved) {
         return NextResponse.json({ error: 'Failed to save your changes' }, { status: 500 });
       }
