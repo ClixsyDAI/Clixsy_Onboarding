@@ -6,7 +6,7 @@
 // same rules as supabase/migrations/013_onboarding_versions.sql (the SQL itself
 // is exercised in a real Postgres engine when the migration is checked).
 
-const SECTIONS_EXPECTED = 10;
+const SECTIONS_EXPECTED = 11;
 let sectionsRun = 0;
 function section(title: string) {
   sectionsRun++;
@@ -572,6 +572,8 @@ async function main() {
       assert(editing.includes("https://old.example"), "edit mode: the saved answers are shown");
       assert(!editing.includes("Analyze my site") && !editing.includes("Thank you"), "edit mode: no site scan trigger, and not the thank-you page");
       assert(wizard(false).includes("Thanks") || wizard(false).includes("onboarding details"), "without edit mode a submitted session still shows the thank-you page");
+      const afterSubmit = wizard(false);
+      assert(afterSubmit.includes("Edit your answers") && afterSubmit.includes("Update account access"), "the thank-you page the wizard shows after a submit offers both links, as a reopened session does");
       const wizardSrc = (await import("node:fs")).readFileSync(new URL("../../components/onboarding/Wizard.tsx", import.meta.url), "utf8");
       assert(wizardSrc.includes("editMode ? 'Submit changes' : 'Submit'") && wizardSrc.includes("/api/public/onboarding/resubmit"), "the last step's button reads 'Submit changes' and calls resubmit");
     }
@@ -585,6 +587,101 @@ async function main() {
       assert(view.includes("answers: latest.current") && view.includes("queue.current.then(save)"), "saves are sent in order with the newest values");
       const shell = fs.readFileSync(new URL("../../components/onboarding/OnboardingShell.tsx", import.meta.url), "utf8");
       assert(/lastView\.current === view\) return;[\s\S]{0,80}void fetchSession\(\)/.test(shell), "a change of ?view reloads the session payload");
+    }
+
+    section("11. a resubmission keeps a staff edit the client did not also change, and logs a field both changed.");
+    {
+      const saveDraft = (step: string, answers: Row) =>
+        saveStep(post("/api/public/onboarding/save-step", { token: TOKEN, stepKey: step, stepIndex: 2, answers, completed: true }));
+      const staffEdit = (step: string, field: string, value: unknown) => {
+        const row = db.onboarding_answers.find((a) => a.step_key === step)!;
+        row.answers = { ...(row.answers as Row), [field]: value };
+      };
+      const conflictRows = () => db.admin_activity_log.filter((r) => r.action === "onboarding.resubmit_field_conflict");
+      const original = { business_name: "Old Co", business_phone: "555-0101", physical_address: "1 Main St" };
+
+      installStub();
+      seed();
+      await saveDraft("business_overview", { ...original, business_name: "Client Co" });
+      const stored = draftOf("business_overview")?.answers as Row;
+      assert(JSON.stringify(stored.__base) === JSON.stringify(original), "the first draft save records the stored answers it started from");
+      await saveDraft("business_overview", { ...original, business_name: "Client Co 2" });
+      assert(JSON.stringify((draftOf("business_overview")?.answers as Row).__base) === JSON.stringify(original), "a later save of the same draft keeps that starting point");
+      const { getSessionDrafts } = await import("../supabase/server");
+      const read = (await getSessionDrafts(SESSION_ID))[0];
+      assert(!("__base" in read.answers) && JSON.stringify(read.base) === JSON.stringify(original), "reading drafts separates the answers from the starting point");
+
+      installStub();
+      seed();
+      await saveDraft("business_overview", { ...original, business_name: "Client Co" });
+      staffEdit("business_overview", "business_phone", "555-STAFF");
+      staffEdit("business_overview", "physical_address", "9 Staff Ave");
+      db.onboarding_versions.push({
+        session_id: SESSION_ID,
+        client_id: CLIENT_ID,
+        workbook_id: TEST_WORKBOOK,
+        version: 2,
+        kind: "staff_edit",
+        actor_type: "staff",
+        actor: "staff",
+        changed_fields: [],
+        snapshot: Object.fromEntries(db.onboarding_answers.map((a) => [a.step_key as string, a.answers])),
+        note: null,
+        is_test: true,
+      });
+      const res = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      const body = (await res.json()) as { version?: number; changedFields?: string[] };
+      const merged = answerOf("business_overview");
+      assert(res.status === 200 && merged.business_name === "Client Co", "the field the client changed takes the client's value");
+      assert(merged.business_phone === "555-STAFF" && merged.physical_address === "9 Staff Ave", "staff edits made after the draft started, on fields the client left alone, survive");
+      assert(JSON.stringify(body.changedFields) === JSON.stringify(["business_overview.business_name"]), "the response lists only the field the client changed");
+      const v3 = db.onboarding_versions.find((v) => v.version === 3);
+      assert(JSON.stringify(((v3?.changed_fields ?? []) as { path: string }[]).map((c) => c.path)) === JSON.stringify(["business_overview.business_name"]), "the resubmission version lists only what that submission changed");
+      assert(conflictRows().length === 0, "no conflict row when the two changes do not overlap");
+
+      installStub();
+      seed();
+      await saveDraft("business_overview", { ...original, business_name: "Client Co" });
+      staffEdit("business_overview", "business_name", "Staff Co");
+      staffEdit("business_overview", "business_phone", "555-STAFF");
+      await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(answerOf("business_overview").business_name === "Client Co" && answerOf("business_overview").business_phone === "555-STAFF", "a field both changed takes the client's value; the other staff edit survives");
+      assert(conflictRows().length === 1, "exactly one conflict row per resubmission");
+      const row = conflictRows()[0];
+      const detail = row.detail as { test: boolean; version: number; fields: { path: string; base: unknown; staff: unknown; client: unknown }[] };
+      assert(row.target_type === "client" && row.result === "ok" && row.actor_email === null && row.target_workbook_id === TEST_WORKBOOK, "written like the identity-change row: client target, no actor");
+      assert(detail.test === true && detail.version === 2 && detail.fields.length === 1, "test:true for a test client, with the version and one field");
+      const f = detail.fields[0];
+      assert(f.path === "business_overview.business_name" && f.base === "Old Co" && f.staff === "Staff Co" && f.client === "Client Co", "the field lists the base, staff and client values");
+
+      installStub();
+      seed({ workbookId: "AbC123xyz" });
+      await saveDraft("goals_strategy", { success_definition: "Client goal" });
+      staffEdit("goals_strategy", "success_definition", "Staff goal");
+      await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert((conflictRows()[0]?.detail as { test: boolean }).test === false, "test:false for a real client");
+
+      installStub();
+      seed();
+      await saveDraft("goals_strategy", { success_definition: "Same as staff" });
+      staffEdit("goals_strategy", "success_definition", "Same as staff");
+      await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(conflictRows().length === 0, "both sides ending on the same value is not a conflict");
+
+      installStub();
+      seed();
+      db.onboarding_answer_drafts.push({ session_id: SESSION_ID, step_key: "business_overview", answers: { ...original, business_name: "Legacy Co" } });
+      staffEdit("business_overview", "business_phone", "555-STAFF");
+      await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(answerOf("business_overview").business_name === "Legacy Co" && conflictRows().length === 0, "a draft saved before the starting point was recorded still applies its changed fields");
+
+      installStub();
+      seed();
+      await saveDraft("goals_strategy", { success_definition: "Client goal" });
+      staffEdit("goals_strategy", "success_definition", "Staff goal");
+      failWrites.add("admin_activity_log");
+      const failed = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
+      assert(failed.status === 200, "a failed conflict log write never fails the resubmission");
     }
 
     console.log = origLog;
