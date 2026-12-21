@@ -36,7 +36,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
 
-  const session = await getSessionByToken(token);
+  let session;
+  try {
+    session = await getSessionByToken(token);
+  } catch (err) {
+    console.error('submit-feedback: session lookup failed', err instanceof Error ? err.message : 'unknown error');
+    return NextResponse.json({ error: 'Service temporarily unavailable', code: 'session_lookup_failed' }, { status: 503 });
+  }
   if (!session) {
     return NextResponse.json({ error: 'Session not found' }, { status: 404 });
   }
