@@ -17,7 +17,7 @@ process.env.FIRECRAWL_API_KEY = 'fc-test-key-not-real';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { FirecrawlProvider } from './providers/firecrawl';
-import { detectPlatform, isGroundedLocation, isGroundedSummary, visibleHtmlText, visibleMarkdownText } from './grounding';
+import { detectPlatform, extractStreetAddresses, isGroundedLocation, pageHasBodyBeyond, isGroundedSummary, visibleHtmlText, visibleMarkdownText } from './grounding';
 import { extractJsonLdName, extractSiteNames, isGenericName, sanitiseBrandName } from './brand-name-sanitiser';
 import { buildPrefillMap } from './field-mapping';
 import { buildQuestionOverrides } from './question-overrides';
@@ -104,6 +104,22 @@ async function main() {
       assert(insights.brand_name === 'Example Domain', `the name is the page's own title (got ${insights.brand_name})`);
     }
 
+    {
+      const sentence = 'This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.';
+      const markdown = `${sentence}\n\n[Learn more](https://www.iana.org/domains/example/with/a/long/path/that/pads/the/markdown/past/three/hundred/characters/so/only/the/visible/text/is/short/enough/to/matter)`;
+      assert(markdown.length >= 300, `the markdown is over 300 characters (${markdown.length}) because of the link target`);
+      const { insights } = await scan('https://example.com', {
+        markdown,
+        rawHtml: `<html><head><title>Example Domain</title></head><body><p>${sentence}</p></body></html>`,
+        metadata: { title: 'Example Domain', sourceURL: 'https://example.com' },
+        json: { business_name: 'Example Domain', business_summary: sentence },
+      });
+      assert(insights.business_summary === undefined, `the page's own one-sentence text is not offered as a summary (got ${JSON.stringify(insights.business_summary)})`);
+      const body = `${sentence} ${'x'.repeat(342 - sentence.length - 1)}`;
+      assert(!pageHasBodyBeyond(sentence, body), 'a 342-character page whose text is mostly the summary has no body beyond it');
+      assert(pageHasBodyBeyond('We fix pipes.', 'word '.repeat(200)), 'a page with a real body backs a short summary');
+    }
+
     // =========================================================
     out('--- 2. platform: only from the page source ---');
     {
@@ -159,6 +175,14 @@ async function main() {
         },
       });
       assert(!!full.insights.business_summary && full.insights.business_summary.includes('car accidents'), 'a grounded summary on a full page is kept');
+      const formPrompt = await scan('https://www.cellinolaw.com', {
+        markdown: `# Cellino Law\n\nFill out the form below and we will respond to you shortly.\n\n${LONG_PROSE}`,
+        rawHtml: `<html><body>${LONG_PROSE}</body></html>`,
+        metadata: { title: 'Cellino Law', sourceURL: 'https://www.cellinolaw.com' },
+        json: { business_name: 'Cellino Law' },
+      });
+      assert(!/form below|respond to you/i.test(formPrompt.insights.business_summary ?? ''), `a contact-form prompt is not the summary (got ${JSON.stringify(formPrompt.insights.business_summary)})`);
+      assert((formPrompt.insights.business_summary ?? '').includes('Northern California'), 'the next real paragraph is used instead');
       const invented = await scan('https://www.cellinolaw.com', {
         markdown: `# Cellino Law\n\n${LONG_PROSE}`,
         rawHtml: `<html><body>${LONG_PROSE}</body></html>`,
@@ -187,6 +211,28 @@ async function main() {
       const names = [...r.insights.primary_locations, ...r.insights.secondary_locations].map((l) => l.name);
       assert(names.join() === 'Sacramento,Fresno', `only the places on the page remain (got ${names.join()})`);
       assert(String(r.prefill.main_geographical_areas?.suggested_value) === 'Sacramento, Fresno', 'the area pre-fill lists only those');
+    }
+
+    {
+      const offices = '(716) 931-6139 800 Delaware Ave Buffalo, NY 14209 | 420 Lexington Ave Suite 2001 New York, NY 10170 | 401 Broadhollow Rd Suite 302 Melville, NY 11747 | 1409 Fulton Street Suite 101 Brooklyn, NY 11216 | 2756 Seneca St Buffalo, NY 14224 | 73 State Street Rochester, NY 14614 | 5477 Main St. Amherst, NY 14221 | 52 N. Main St. Fairport, NY 14450 | 42-40 Bell Boulevard, Suite 206 Bayside, New York 11361 | 4251 Big Tree Rd, Buffalo, NY 14219 | call 800 555 0100 today';
+      const found = extractStreetAddresses(offices);
+      assert(found.length === 10, `all 10 written offices are read from the page text (got ${found.length}: ${found.join(' ; ')})`);
+      assert(found[0] === '800 Delaware Ave Buffalo, NY 14209' && found[8] === '42-40 Bell Boulevard, Suite 206 Bayside, New York 11361', 'phone numbers are not part of an address; hyphenated numbers and full state names work');
+      assert(extractStreetAddresses('We have 3 offices in Buffalo, NY and served 14209 clients.').length === 0, 'prose with a state and a number is not an address');
+      const page = `<html><body><p>${LONG_PROSE}</p><p>${offices}</p></body></html>`;
+      const r = await scan('https://www.cellinolaw.com', {
+        markdown: LONG_PROSE,
+        rawHtml: page,
+        metadata: { title: 'Cellino Law', sourceURL: 'https://www.cellinolaw.com' },
+        json: {
+          business_name: 'Cellino Law',
+          office_addresses: ['800 Delaware Ave, Buffalo, NY 14209', '73 State Street, Rochester, NY 14614', '9 Nowhere Rd, Boise, ID 83702'],
+        },
+      });
+      const listed = r.insights.contact_public?.addresses ?? [];
+      assert(listed.length === 10, `the model's partial list is completed from the page: 10 offices (got ${listed.length})`);
+      assert(!listed.some((a: string) => a.includes('Nowhere')), 'an office the page does not write is still dropped');
+      assert(listed.filter((a: string) => a.includes('Delaware')).length === 1, 'an office the model and the page both gave is listed once');
     }
 
     // =========================================================
