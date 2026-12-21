@@ -137,6 +137,37 @@ export function isGroundedSummary(summary: string, visibleText: string): boolean
   return myPairs.filter((p) => pagePairs.has(p)).length / myPairs.length >= SUMMARY_PAIR_SHARE;
 }
 
+const ENGLISH_WORDS = new Set(['the', 'and', 'for', 'you', 'your', 'our', 'with', 'this', 'that', 'are', 'was', 'not', 'from', 'have', 'will', 'can', 'who', 'all', 'about', 'when', 'what', 'they', 'their', 'has', 'any', 'but', 'its', 'use', 'may', 'avoid']);
+const OTHER_LANGUAGE_WORDS = new Set([
+  'de', 'la', 'le', 'les', 'des', 'du', 'est', 'une', 'pas', 'que', 'qui', 'sans', 'pour', 'dans', 'sur', 'ne', 'ce', 'il', 'son', 'ou', 'et', 'aux', 'au', 'ses',
+  'el', 'los', 'las', 'del', 'por', 'con', 'una', 'para', 'esto', 'este', 'esta', 'sin', 'al', 'en', 'se', 'es', 'su', 'lo',
+  'der', 'die', 'das', 'und', 'ist', 'nicht', 'mit', 'ein', 'eine', 'von', 'zu', 'den', 'dem', 'auf', 'fur',
+  'di', 'che', 'il', 'per', 'non', 'uno', 'della', 'delle', 'um', 'uma', 'os', 'em', 'nao', 'com',
+]);
+
+/**
+ * Visible-text length counting only text written in the page's own language. A page
+ * can carry the same notice in several languages (example.com adds Arabic, Chinese,
+ * French, Russian and Spanish copies by script); those translations are not a body
+ * of business content, so they do not make a one-sentence page look substantial.
+ */
+export function nativeLanguageLength(visibleText: string): number {
+  let total = 0;
+  for (const segment of visibleText.split(/\n+|(?<=[.!?\u3002])\s+/)) {
+    const text = segment.replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const letters = text.match(/\p{L}/gu) ?? [];
+    const nonLatin = letters.filter((c) => !/\p{Script=Latin}/u.test(c)).length;
+    if (letters.length > 0 && nonLatin / letters.length > 0.3) continue;
+    const tokens = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').split(/[^a-z]+/).filter(Boolean);
+    const english = tokens.filter((t) => ENGLISH_WORDS.has(t)).length;
+    const other = tokens.filter((t) => OTHER_LANGUAGE_WORDS.has(t)).length;
+    if (other >= 2 && other > english) continue;
+    total += text.length;
+  }
+  return total;
+}
+
 /**
  * A page can back a summary only when it has a body beyond that summary: its
  * visible text (link targets excluded) is at least THIN_PAGE_CHARS long and the
@@ -146,7 +177,7 @@ export function isGroundedSummary(summary: string, visibleText: string): boolean
  */
 export const SUMMARY_MAX_PAGE_SHARE = 0.4;
 export function pageHasBodyBeyond(summary: string, visibleText: string): boolean {
-  const page = visibleText.replace(/\s+/g, ' ').trim().length;
+  const page = nativeLanguageLength(visibleText);
   return page >= THIN_PAGE_CHARS && summary.trim().length <= page * SUMMARY_MAX_PAGE_SHARE;
 }
 
@@ -159,7 +190,7 @@ const US_STATES = 'AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|M
  */
 export function extractStreetAddresses(visibleText: string): string[] {
   const re = new RegExp(
-    `(?<![\\w-])\\d{1,5}(?:-\\d{1,5})?\\s+(?:\\d+(?:st|nd|rd|th)|[A-Za-z][A-Za-z.'-]*)[A-Za-z0-9 .,'#&-]{2,70}?,?\\s+(?:${US_STATES}|New York)\\.?,?\\s+\\d{5}(?:-\\d{4})?(?!\\d)`,
+    `(?<![\\w-])(?!\\d{3}-\\d{4}(?!\\d))\\d{1,5}(?:-\\d{1,5})?\\s+(?:\\d+(?:st|nd|rd|th)|[A-Za-z][A-Za-z.'-]*)(?:(?!##| - )[A-Za-z0-9 .,'#&-]){2,70}?,?\\s+(?:${US_STATES}|New York)\\.?,?\\s+\\d{5}(?:-\\d{4})?(?!\\d)`,
     'g',
   );
   const seen = new Set<string>();
