@@ -82,13 +82,41 @@ export async function purgeTestClients(db: Db, workbookId?: string): Promise<Pur
   if (clientIds.length > 0) {
     const { data, error } = await db
       .from("onboarding_sessions")
-      .select("id, site_intelligence_id")
+      .select("id, site_intelligence_id, created_at")
       .in("client_id", clientIds);
     if (error) return { ok: false, status: 500, error: `sessions lookup: ${error.message}` };
-    const rows = (data ?? []) as { id: string; site_intelligence_id: string | null }[];
+    const rows = (data ?? []) as { id: string; site_intelligence_id: string | null; created_at: string }[];
     sessionIds = rows.map((r) => r.id);
+    // A session's link moves to its newest scan, so earlier scans of the same session are no longer
+    // linked. Their URLs are in the rate-limit audit rows, and a scan nothing links is safe to remove.
+    const { data: scanEvents, error: scanEventsError } = await db
+      .from("onboarding_audit_events")
+      .select("payload")
+      .in("session_id", sessionIds)
+      .eq("event_type", "site_intelligence_analyze_requested");
+    if (scanEventsError) {
+      return { ok: false, status: 500, error: `scan requests lookup: ${scanEventsError.message}` };
+    }
+    const scannedUrls = [
+      ...new Set(
+        ((scanEvents ?? []) as { payload: { website_url?: unknown } | null }[])
+          .map((e) => e.payload?.website_url)
+          .filter((v): v is string => typeof v === "string"),
+      ),
+    ];
+    let replaced: string[] = [];
+    if (scannedUrls.length > 0) {
+      const since = rows.map((r) => r.created_at).sort()[0];
+      const { data: scans, error: scansError } = await db
+        .from("onboarding_site_intelligence")
+        .select("id")
+        .in("website_url", scannedUrls)
+        .gte("created_at", since);
+      if (scansError) return { ok: false, status: 500, error: `scans lookup: ${scansError.message}` };
+      replaced = ((scans ?? []) as { id: string }[]).map((r) => r.id);
+    }
     const candidates = [
-      ...new Set(rows.map((r) => r.site_intelligence_id).filter((v): v is string => !!v)),
+      ...new Set([...rows.map((r) => r.site_intelligence_id).filter((v): v is string => !!v), ...replaced]),
     ];
     if (candidates.length > 0) {
       const { data: shared, error: sharedError } = await db

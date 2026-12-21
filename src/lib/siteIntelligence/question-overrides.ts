@@ -133,8 +133,8 @@ const OVERRIDE_RULES: OverrideRule[] = [
   {
     field_key: 'physical_address',
     generate: (insights) => {
-      if (!insights.contact_public?.address) return null;
-      const count = insights.contact_public.addresses?.length ?? 0;
+      const count = insights.contact_public?.addresses?.length ?? 0;
+      if (!insights.contact_public?.address && count === 0) return null;
       return {
         label_override: count > 1
           ? `We found ${count} office addresses on your website, the main one first. Are they correct?`

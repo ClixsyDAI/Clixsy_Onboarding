@@ -184,16 +184,30 @@ function addressesMainFirst(main: string | undefined, offices: string[]): string
   return first ? [first, ...offices.filter((o) => o !== first)] : offices;
 }
 
+const bareHost = (h: string) => h.toLowerCase().replace(/^www\./, '');
+
+/** One key per page: host (without www) plus path, ignoring scheme, trailing slashes, query and fragment. */
+function pageKey(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${bareHost(u.hostname)}${u.pathname.replace(/\/+$/, '').toLowerCase()}`;
+  } catch { return url; }
+}
+
 function prioritizeUrls(urls: string[], baseUrl: string): string[] {
-  const domain = extractDomain(baseUrl);
+  const domain = bareHost(extractDomain(baseUrl));
   const scored: { url: string; score: number }[] = [];
+  const seen = new Set<string>();
   for (const url of urls) {
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       if (parsed.username || parsed.password) continue;
-      if (parsed.hostname !== domain) continue;
+      if (bareHost(parsed.hostname) !== domain) continue;
       if (!isRealPageUrl(url)) continue;
+      const key = pageKey(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
       const path = parsed.pathname.toLowerCase().replace(/\/$/, '');
       let score = 100;
       for (let i = 0; i < PRIORITY_PATTERNS.length; i++) {
@@ -830,9 +844,11 @@ cms_platform per the schema.`,
     }
 
     // Build key pages list
+    const listedPages = new Set(keyPages.map((k) => pageKey(k.url)));
     for (const url of urlsToScrape.slice(1, 8)) {
       try {
-        if (!isRealPageUrl(url)) continue;
+        if (!isRealPageUrl(url) || listedPages.has(pageKey(url))) continue;
+        listedPages.add(pageKey(url));
         keyPages.push({ url, title: keyPageTitle(url, mapTitles.get(url)), reason: 'High-signal page' });
       } catch { /* skip */ }
     }
@@ -966,8 +982,8 @@ cms_platform per the schema.`,
         secondary_services: secondaryServices,
         primary_locations: primaryLocations,
         secondary_locations: secondaryLocations,
-        contact_public: (phone || email || address)
-          ? { phone, email, address, ...(officeAddresses.length > 1 ? { addresses: addressesMainFirst(address, officeAddresses) } : {}) }
+        contact_public: (phone || email || address || officeAddresses.length > 0)
+          ? { phone, email, address, ...(officeAddresses.length > 1 || (officeAddresses.length === 1 && !address) ? { addresses: addressesMainFirst(address, officeAddresses) } : {}) }
           : undefined,
         social_links: socialLinks,
         key_pages: keyPages,
