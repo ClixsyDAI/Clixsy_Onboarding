@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { FirecrawlProvider } from './providers/firecrawl';
 import { detectPlatform, extractStreetAddresses, isGroundedLocation, pageHasBodyBeyond, isGroundedSummary, visibleHtmlText, visibleMarkdownText } from './grounding';
 import { extractJsonLdName, extractSiteNames, isGenericName, sanitiseBrandName } from './brand-name-sanitiser';
+import { passesSummaryHygiene } from './extraction-sanitisers';
 import { buildPrefillMap } from './field-mapping';
 import { buildQuestionOverrides } from './question-overrides';
 
@@ -120,6 +121,30 @@ async function main() {
       assert(pageHasBodyBeyond('We fix pipes.', 'word '.repeat(200)), 'a page with a real body backs a short summary');
     }
 
+    {
+      const en = 'This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.';
+      const translations = [
+        'هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.',
+        '该域名仅用于文档示例，无需获得许可。这并非一项服务，请勿将其用于测试和监控目的。',
+        'L’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable.  Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.',
+        'Данный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.',
+        'Este dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas o monitoreos.',
+      ];
+      const markdown = [en, ...translations, '[Learn more](https://iana.org/help/example-domains)'].join('\n\n');
+      assert(visibleMarkdownText(markdown).length > 700, 'the rendered page is long once the script adds its translations');
+      assert(!pageHasBodyBeyond(en, visibleMarkdownText(markdown)), 'translations of the one notice are not a body beyond it');
+      const { insights, result, prefill } = await scan('https://example.com', {
+        markdown,
+        rawHtml: `<html><head><title>Example Domain</title></head><body><p>${en}</p>${translations.map((t) => `<p>${t}</p>`).join('')}</body></html>`,
+        metadata: { title: 'Example Domain', sourceURL: 'https://example.com' },
+        json: { business_name: 'Example Domain', business_summary: en, fonts: ['Arial', 'Helvetica'] },
+      });
+      assert(insights.business_summary === undefined, `the translated one-notice page has no summary (got ${JSON.stringify(insights.business_summary)})`);
+      assert(!('typography_fonts' in prefill), 'a font the page never names is not pre-filled');
+      assert(result.tech_stack === undefined && !insights.contact_public, 'nothing else is kept either');
+      assert(pageHasBodyBeyond('We fix pipes.', 'Nous réparons les tuyaux. '.repeat(20) + LONG_PROSE), 'a real English body still counts when a French copy sits beside it');
+    }
+
     // =========================================================
     out('--- 2. platform: only from the page source ---');
     {
@@ -192,6 +217,20 @@ async function main() {
       assert(invented.insights.business_summary !== undefined && invented.insights.business_summary.length > 0 && !invented.insights.business_summary.includes('innovative'), 'an invented summary is replaced by a sentence from the page, never kept');
     }
 
+    {
+      assert(!passesSummaryHygiene('I was hoping my attorney would help me figure out how I was going to help take care of my family and they did.'), 'a client review in the first person is not the firm\'s summary');
+      assert(!passesSummaryHygiene('> Great experience with this firm! In my time of need I felt cared for and well spoken for.'), 'a quoted review block is not a summary');
+      assert(!passesSummaryHygiene('Gavin and his crew were absolutely fabulous. I am so happy we chose Superior Comfort for our home.'), 'a customer thank-you is not a summary');
+      assert(passesSummaryHygiene('Cellino Law is a personal injury firm that represents people hurt in car and truck accidents across New York.'), 'a firm describing itself passes');
+      const r = await scan('https://superiorcomforthvac.com', {
+        markdown: `# Superior Comfort\n\n${LONG_PROSE}\n\nGavin and his crew were absolutely fabulous and courteous at our house. I am so happy we chose Superior Comfort for the work.`,
+        rawHtml: `<html><body>${LONG_PROSE}<blockquote>Gavin and his crew were absolutely fabulous and courteous at our house. I am so happy we chose Superior Comfort for the work.</blockquote></body></html>`,
+        metadata: { title: 'Superior Comfort', sourceURL: 'https://superiorcomforthvac.com' },
+        json: { business_name: 'Superior Comfort', business_summary: 'Gavin and his crew were absolutely fabulous and courteous at our house. I am so happy we chose Superior Comfort for the work.' },
+      });
+      assert(r.insights.business_summary !== undefined && !r.insights.business_summary.includes('Gavin'), `a review the model copied is dropped for the page's own prose (got ${JSON.stringify(r.insights.business_summary)})`);
+    }
+
     // =========================================================
     out('--- 4. locations: kept only when the visible text writes them ---');
     {
@@ -233,6 +272,14 @@ async function main() {
       assert(listed.length === 10, `the model's partial list is completed from the page: 10 offices (got ${listed.length})`);
       assert(!listed.some((a: string) => a.includes('Nowhere')), 'an office the page does not write is still dropped');
       assert(listed.filter((a: string) => a.includes('Delaware')).length === 1, 'an office the model and the page both gave is listed once');
+    }
+
+    {
+      const text = '(801) 506-0800 Bountiful Good Guys Injury Law 503 W 2600 S #200 Bountiful, UT 84010 Offices 5000 at No. 1,459 ## Offices - Melbourne 927 E New Haven Ave, #201 Melbourne, FL 32901';
+      const found = extractStreetAddresses(text);
+      assert(found.includes('503 W 2600 S #200 Bountiful, UT 84010'), `the street address starts at its own number, not a phone tail (got ${JSON.stringify(found)})`);
+      assert(found.includes('927 E New Haven Ave, #201 Melbourne, FL 32901'), 'a heading and list dash end a candidate address');
+      assert(found.length === 2 && !found.some((a) => /0800|##|No\./.test(a)), 'no phone fragment, heading mark or stray number in an address');
     }
 
     // =========================================================

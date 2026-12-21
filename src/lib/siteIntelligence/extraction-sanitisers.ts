@@ -349,6 +349,11 @@ export function passesSummaryHygiene(candidate: string | undefined | null): bool
   // p4-1b: structural backstop — see passesProseShape.
   if (!passesProseShape(trimmed)) return false;
 
+  // A client review is a customer talking, not the business describing itself:
+  // a quoted block, or first person singular ("I was hoping my attorney ...").
+  if (/^\s*(?:>|["\u201C])/.test(trimmed)) return false;
+  if (/\bI(?:['\u2019](?:m|ve|d|ll))?(?![\w'\u2019])/.test(trimmed) || /\b(?:my|me|myself)\b/i.test(trimmed)) return false;
+
   return true;
 }
 

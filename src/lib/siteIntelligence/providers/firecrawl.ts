@@ -578,8 +578,9 @@ service, privacy policy, marketing-consent checkboxes, or compliance
 disclaimers as source material. Never include phrases like "by
 checking this box", "consent to receive", "marketing and promotional",
 "opt out", "data rates apply", "privacy policy", "terms of service".
-If you can't find a clean summary in those primary sources, return an
-empty string — downstream code will supply a generic fallback.
+Never use a client review or testimonial (a customer speaking in the
+first person) as the summary. If you can't find a clean summary in
+those primary sources, return an empty string.
 
 For locations_cities (Stage 11 / Fix 3): return geographic locations
 ONLY. Each entry must be a city, region, county, state, or country
@@ -767,7 +768,7 @@ cms_platform per the schema.`,
             if (typeof c === 'string' && grounded('brand_color', isGroundedColor(c, corpus))) colors.push(c);
           }
         }
-        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string') fonts.push(f); }
+        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string' && grounded('font', isGroundedText(f, corpus))) fonts.push(f); }
 
         evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /scrape json format` });
       }
