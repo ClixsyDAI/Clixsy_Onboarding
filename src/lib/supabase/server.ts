@@ -119,9 +119,9 @@ export async function getClientById(clientId: string): Promise<Client | null> {
  * than merely stopping the caller waiting, which is why `withDeadline` hands
  * one to its `run` callback — see the note there.
  *
- * The return contract is unchanged (null on any failure), so the caller that
- * needs to tell "no such session" apart from "Supabase never answered" must
- * get that from `withDeadline` rejecting, not from this function.
+ * Resolves null only when no session has this token (PGRST116). Any other
+ * Supabase error rejects, so a database failure is never mistaken for an
+ * unknown link.
  */
 export async function getSessionByToken(
   token: string,
@@ -135,9 +135,11 @@ export async function getSessionByToken(
   if (opts?.signal) query = query.abortSignal(opts.signal);
   const { data, error } = await query.single();
 
-  if (error || !data) {
-    return null;
+  if (error) {
+    if (error.code === 'PGRST116') return null;
+    throw new Error(`session lookup failed: ${error.code || 'no code'} ${error.message}`);
   }
+  if (!data) return null;
 
   return data as OnboardingSession;
 }

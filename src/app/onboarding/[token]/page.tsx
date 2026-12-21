@@ -24,13 +24,14 @@ export default async function OnboardingPage({ params, searchParams }: Onboardin
   // through verbatim — verification is server-side in every API route.
   const { am, view } = await searchParams;
 
-  // An unknown token answers 404 with the branded not-found page. A lookup that
-  // throws (config or outage) falls through so the shell shows its own error.
-  let session = undefined;
+  // An unknown token answers 404 with the branded not-found page. A failed
+  // lookup throws into the branded error page.
+  let session;
   try {
     session = await getSessionByToken(token);
   } catch (err) {
-    console.error('onboarding page: session lookup threw', err instanceof Error ? err.message : err);
+    console.error('onboarding page: session lookup failed', err instanceof Error ? err.message : 'unknown error');
+    throw err;
   }
   if (session === null) notFound();
 
