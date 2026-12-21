@@ -51,7 +51,7 @@ function buildFallbackSummary(insights: WebsiteSnapshotProps['insights']): strin
     .slice(0, 2)
     .map((l) => l.name.trim())
     .filter(Boolean);
-  if (!brand && serviceNames.length === 0 && locationNames.length === 0) return null;
+  if (serviceNames.length === 0 && locationNames.length === 0) return null;
 
   const parts: string[] = [];
   if (brand && serviceNames.length > 0) {
