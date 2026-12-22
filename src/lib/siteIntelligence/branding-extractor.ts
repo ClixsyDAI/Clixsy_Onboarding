@@ -268,6 +268,7 @@ function cleanFontFamilyParam(raw: string): string {
 function cleanCssFontToken(raw: string): string {
   // Trim first so the quote anchors hit the actual first/last char.
   return raw
+    .replace(/!\s*important/gi, '')
     .trim()
     .replace(/^["']/, '')
     .replace(/["']$/, '')

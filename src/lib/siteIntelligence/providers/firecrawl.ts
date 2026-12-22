@@ -16,13 +16,17 @@ import {
   pageHasBodyBeyond,
   buildCorpus,
   detectPlatform,
-  isGroundedAddress,
+  addressSearchText,
+  groundAddress,
+  isDeclaredFont,
   isGroundedColor,
   isGroundedEmail,
   isGroundedLocation,
   isGroundedPhone,
   isGroundedSummary,
   isGroundedText,
+  phoneEvidenceText,
+  structuredAddresses,
   visibleHtmlText,
   visibleMarkdownText,
 } from '../grounding';
@@ -193,7 +197,8 @@ async function firecrawlFetch(
 /** The main address leads the list; every other office follows once, in the order the page gave them. */
 function addressesMainFirst(main: string | undefined, offices: string[]): string[] {
   const norm = (a: string) => a.replace(/\s+/g, ' ').trim().toLowerCase();
-  const first = main ? offices.find((o) => norm(o).startsWith(norm(main)) || norm(main).startsWith(norm(o))) ?? main : undefined;
+  const key = (a: string) => `${a.match(/\d+/)?.[0]}|${a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1]}`;
+  const first = main ? offices.find((o) => norm(o).startsWith(norm(main)) || norm(main).startsWith(norm(o)) || key(o) === key(main)) ?? main : undefined;
   return first ? [first, ...offices.filter((o) => o !== first)] : offices;
 }
 
@@ -251,7 +256,7 @@ function parseMarkdownForInsights(
   let businessSummary: string | undefined;
 
   // Extract phone numbers (US format)
-  const phoneMatches = allContent.match(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g);
+  const phoneMatches = visibleMarkdownText(allContent).match(/(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/g);
   if (phoneMatches) phone = phoneMatches[0];
 
   // Extract email
@@ -259,7 +264,7 @@ function parseMarkdownForInsights(
   if (emailMatch) email = emailMatch[0];
 
   // Extract address patterns (number + street + city/state)
-  const addressMatch = allContent.match(/\d{1,5}\s+[\w\s]+(?:St|Ave|Blvd|Dr|Rd|Way|Ln|Ct|Pl|Pkwy|Hwy)[\w\s,]+(?:WA|CA|TX|NY|FL|IL|OH|PA|GA|NC|MI|NJ|VA|AZ|MA|TN|IN|MO|MD|WI|CO|MN|SC|AL|LA|KY|OR|OK|CT|UT|IA|NV|AR|MS|KS|NM|NE|HI|WV|ID|ME|NH|RI|MT|DE|SD|ND|AK|VT|WY|DC)\s+\d{5}/i);
+  const addressMatch = allContent.match(/\d{1,5} +[\w ]+(?:St|Ave|Blvd|Dr|Rd|Way|Ln|Ct|Pl|Pkwy|Hwy)[\w ,]+(?:WA|CA|TX|NY|FL|IL|OH|PA|GA|NC|MI|NJ|VA|AZ|MA|TN|IN|MO|MD|WI|CO|MN|SC|AL|LA|KY|OR|OK|CT|UT|IA|NV|AR|MS|KS|NM|NE|HI|WV|ID|ME|NH|RI|MT|DE|SD|ND|AK|VT|WY|DC) +\d{5}/i);
   if (addressMatch) address = addressMatch[0].trim();
 
   // Extract services from headings and list items
@@ -687,6 +692,18 @@ cms_platform per the schema.`,
       visibleMarkdownText(metaText),
     ].join('\n');
 
+    const siteAddresses = structuredAddresses(homepageHtml);
+    const addressParts = [
+      { text: homepageMarkdown, markdown: true },
+      { text: visibleHtmlText(homepageHtml) },
+      { text: pageTitle },
+      { text: metaText },
+      ...siteAddresses.map((text) => ({ text })),
+    ];
+    const pageAddresses = [...siteAddresses, ...extractStreetAddresses(pageVisibleText)];
+    let addressText = addressSearchText(addressParts);
+    let phoneCorpus = [visibleMarkdownText(homepageMarkdown), phoneEvidenceText(homepageHtml), pageTitle, metaText].join('\n');
+
     try {
       console.log(`[Firecrawl] json extraction keys=${homepageJson ? Object.keys(homepageJson).join(',') : 'none'}`);
 
@@ -746,17 +763,19 @@ cms_platform per the schema.`,
             }
           }
         }
-        if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, corpus))) phone = d.phone;
+        if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, phoneCorpus))) phone = d.phone;
         if (d.email && typeof d.email === 'string' && grounded('email', isGroundedEmail(d.email, corpus))) email = d.email;
-        if (d.address && typeof d.address === 'string' && grounded('address', isGroundedAddress(d.address, corpus))) address = d.address;
+        const wholeAddress = typeof d.address === 'string' ? groundAddress(d.address, addressText, pageAddresses) : undefined;
+        if (d.address && typeof d.address === 'string' && grounded('address', !!wholeAddress)) address = wholeAddress;
         if (Array.isArray(d.office_addresses)) {
           const seen = new Set<string>();
           for (const a of d.office_addresses) {
             if (typeof a !== 'string') continue;
-            const line = a.replace(/\s+/g, ' ').trim();
+            const whole = groundAddress(a, addressText, pageAddresses);
+            if (!grounded('office_address', !!whole)) continue;
+            const line = whole as string;
             const key = line.toLowerCase();
             if (line.length < 8 || line.length > 200 || seen.has(key)) continue;
-            if (!grounded('office_address', isGroundedAddress(line, corpus))) continue;
             seen.add(key);
             officeAddresses.push(line);
           }
@@ -768,7 +787,7 @@ cms_platform per the schema.`,
             if (typeof c === 'string' && grounded('brand_color', isGroundedColor(c, corpus))) colors.push(c);
           }
         }
-        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string' && grounded('font', isGroundedText(f, corpus))) fonts.push(f); }
+        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string' && grounded('font', isDeclaredFont(f, homepageHtml))) fonts.push(f); }
 
         evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /scrape json format` });
       }
@@ -810,6 +829,8 @@ cms_platform per the schema.`,
         const allContent = distinctPages.join('\n\n');
         const allVisibleText = `${pageVisibleText}\n${visibleMarkdownText(allContent)}`;
         const parsed = parseMarkdownForInsights(allContent, pageTitle, websiteUrl);
+        addressText = addressSearchText([...addressParts, { text: allContent, markdown: true }]);
+        phoneCorpus += `\n${visibleMarkdownText(allContent)}`;
 
         if (services.length === 0 && parsed.services.length > 0) {
           // p4-1b: same per-item hygiene as the LLM path — the markdown
@@ -833,7 +854,7 @@ cms_platform per the schema.`,
         }
         if (!phone && parsed.phone) phone = parsed.phone;
         if (!email && parsed.email) email = parsed.email;
-        if (!address && parsed.address) address = parsed.address;
+        if (!address && parsed.address) address = groundAddress(parsed.address, addressText, pageAddresses);
         if (!businessSummary && parsed.businessSummary && pageHasBodyBeyond(parsed.businessSummary, visibleMarkdownText(homepageMarkdown)) && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
           // Stage 11 / Fix 3: gate the markdown-fallback summary on the
           // same hygiene check so consent-boilerplate paragraphs don't
@@ -950,6 +971,8 @@ cms_platform per the schema.`,
         console.warn('[Firecrawl] Deterministic branding extraction failed:', err);
       }
     }
+
+    if (phone && !isGroundedPhone(phone, phoneCorpus)) phone = undefined;
 
     // Stage 10 / Fix 1: post-process brand_name through the sanitiser so
     // meta-title-shaped values get replaced with cleaner fallbacks

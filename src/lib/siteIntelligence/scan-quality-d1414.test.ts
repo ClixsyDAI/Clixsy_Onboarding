@@ -1,0 +1,173 @@
+// Run: npx tsx src/lib/siteIntelligence/scan-quality-d1414.test.ts
+//
+// D14.14. Three scan-quality problems a strict critic found on production, each
+// covered from trimmed copies of the real public homepages in fixtures/ (head
+// metadata, JSON-LD, text, tel: links, font rules). fetch is stubbed; nothing
+// touches the network. Sections:
+//   1. summary: cookie-banner / consent text is never the summary, and a summary
+//      is grounded as a whole (injury-attorneys.com)
+//   2. addresses: only an address the site writes as one address (andrewpickettlaw.com)
+//   3. phone and font: only what the site's HTML writes or declares (reimerhvac.com)
+
+process.env.FIRECRAWL_API_KEY = 'fc-test-key-not-real';
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { FirecrawlProvider } from './providers/firecrawl';
+import { groundAddress, addressSearchText, structuredAddresses, extractStreetAddresses, isDeclaredFont, isGroundedPhone, isGroundedSummary, phoneEvidenceText, visibleHtmlText } from './grounding';
+import { passesSummaryHygiene } from './extraction-sanitisers';
+
+console.log('[[SUITE-CONTRACT]] sections=3');
+
+const origLog = console.log;
+function assert(cond: boolean, label: string) {
+  origLog(`  ${cond ? 'PASS' : 'FAIL'}  ${label}`);
+  if (!cond) process.exitCode = 1;
+}
+
+const fixture = (name: string) => readFileSync(fileURLToPath(new URL(`./fixtures/${name}.html`, import.meta.url)), 'utf8');
+
+/** Markdown as Firecrawl renders a page: block elements become paragraphs, tags and link targets go. */
+function toMarkdown(html: string): string {
+  const body = html.split('<body')[1] ?? html;
+  return body
+    .replace(/<a(?: href="[^"]*")?>\s*/gi, '[').replace(/\s*<\/a>/gi, '](/x)')
+    .replace(/<h([1-6])>/gi, (_m, n: string) => `\n\n${'#'.repeat(Number(n))} `)
+    .replace(/<\/(?:p|li|h[1-6]|section|footer|ul)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+const realFetch = globalThis.fetch;
+async function scan(url: string, html: string, json: Record<string, unknown>, title: string) {
+  let first = true;
+  globalThis.fetch = (async (input: unknown) => {
+    if (String(input).endsWith('/v2/map')) return new Response(JSON.stringify({ success: true, links: [] }), { status: 200 });
+    if (first) {
+      first = false;
+      return new Response(JSON.stringify({ success: true, data: { markdown: toMarkdown(html), rawHtml: html, metadata: { title, sourceURL: url }, json } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ success: true, data: { markdown: '' } }), { status: 200 });
+  }) as typeof fetch;
+  return new FirecrawlProvider().run(url);
+}
+
+async function main() {
+  console.log = () => {};
+  const out = (...a: unknown[]) => origLog(...a);
+  console.warn = () => {};
+  try {
+    // =========================================================
+    out('--- 1. summary: no cookie or consent text; grounded as a whole (injury-attorneys.com) ---');
+    {
+      const cookie = 'The technical storage or access is strictly necessary for the legitimate purpose of enabling the use of a specific service explicitly requested by the subscriber or user, or for the sole purpose of carrying out the transmission of a communication over an electronic communications network.';
+      const banners = [
+        cookie,
+        'To provide the best experiences, we use technologies like cookies to store and/or access device information. Consenting to these technologies will allow us to process data such as browsing behavior or unique IDs on this site.',
+        'We use cookies to improve your experience. Your privacy matters to us; read our privacy notice to learn how we handle personal information under the CCPA and GDPR.',
+        'This website uses cookies to ensure you get the best experience on our website.',
+        'Statistics The technical storage or access that is used exclusively for statistical purposes on this site.',
+      ];
+      for (const b of banners) assert(!passesSummaryHygiene(b), `banner text refused as a summary: "${b.slice(0, 60)}..."`);
+      assert(!passesSummaryHygiene('OUR RECORD-BREAKING SETTLEMENTS IN SACRAMENTO $32M'), 'a heading set in capitals is not a summary');
+      assert(passesSummaryHygiene('We bake fresh chocolate chip cookies every morning for the neighborhood and ship them across the state.'), 'a business that sells cookies is not refused');
+      assert(passesSummaryHygiene('Demas Law Group represents people injured in car, truck and motorcycle accidents in Sacramento and the surrounding area.'), 'a firm describing itself passes');
+
+      const html = fixture('injury-attorneys.com');
+      assert(visibleHtmlText(html).includes('technical storage or access is strictly necessary'), 'the real page carries the cookie-manager text');
+      const r = await scan('https://www.injury-attorneys.com', html, {
+        business_name: 'Demas Law Group, P.C.',
+        business_summary: cookie,
+        phone: '(916) 444-0100',
+        office_addresses: [
+          '701 Howe Ave, Suite A-1, Sacramento, CA, 95825',
+          '1100 Melody Ln, Suite 208, Roseville, CA, 95678-5203',
+          '9381 E. Stockton Blvd., Suite 212, Elk Grove, CA, 95624',
+          '3841 N Freeway Blvd Suite #100, Sacramento, CA 95834',
+          '5000 Windplay Dr suite 206, El Dorado Hills, CA, 95762',
+        ],
+      }, 'Sacramento Personal Injury Lawyers | Demas Law Group, P.C.');
+      const summary = r.insights?.business_summary ?? '';
+      assert(!/technical storage|cookie|consent|legitimate purpose|subscriber/i.test(summary), `the scan's summary is not cookie or consent text (got ${JSON.stringify(summary)})`);
+      assert(r.insights?.brand_name === 'Demas Law Group, P.C.', `the name is kept (got ${r.insights?.brand_name})`);
+      assert(r.insights?.contact_public?.phone === '(916) 444-0100', `the phone is kept (got ${r.insights?.contact_public?.phone})`);
+      assert(r.insights?.contact_public?.addresses?.length === 5, `the five real office addresses are kept (got ${r.insights?.contact_public?.addresses?.length})`);
+      assert(r.tech_stack?.cms === 'WordPress', `the platform is kept (got ${r.tech_stack?.cms})`);
+
+      const filler = 'Our attorneys handle every stage of the claim, from the first call to the final settlement. '.repeat(14);
+      const page = `Demas Law Group is a Sacramento personal injury firm. ${filler} Free consultation for every injured person who contacts the office. ${filler} Maximum compensation is the goal of every case.`;
+      assert(isGroundedSummary('Demas Law Group is a Sacramento personal injury firm.', page), 'a sentence the page writes is grounded');
+      assert(isGroundedSummary('Demas Law Group is a Sacramento personal injury firm. Our attorneys handle every stage of the claim.', page), 'a summary lifted from one stretch of the page is grounded');
+      assert(!isGroundedSummary('Demas Law Group Sacramento personal injury firm offering free consultation and maximum compensation goal.', page), 'phrases stitched together from different places on the page are not');
+    }
+
+    // =========================================================
+    out('--- 2. addresses: only one the site writes as one address (andrewpickettlaw.com) ---');
+    {
+      const html = fixture('andrewpickettlaw.com.page');
+      const real = ['927 E New Haven Ave, #201, Melbourne, FL 32901', '605 S Palm Ave, Titusville, FL 32796', '1384 Heritage Acres Blvd, Suite D, Rockledge, FL 32955'];
+      const r = await scan('https://andrewpickettlaw.com', html, {
+        business_name: 'Andrew Pickett Law',
+        office_addresses: [
+          ...real,
+          '927 E New Haven Ave, Titusville, FL 32796',
+          '605 S Palm Ave, Suite D, Rockledge, FL 32955',
+          '1384 Heritage Acres Blvd, Melbourne, FL 32901',
+        ],
+      }, 'Melbourne Car Accident and Personal Injury Lawyer | Andrew Pickett Law');
+      const listed = r.insights?.contact_public?.addresses ?? [];
+      const zips = listed.map((a) => a.match(/\d{5}/)?.[0]).sort().join();
+      assert(listed.length === 3, `exactly the 3 real offices are listed (got ${listed.length}: ${listed.join(' ; ')})`);
+      assert(zips === '32796,32901,32955', `one address per real ZIP (got ${zips})`);
+      for (const a of listed) assert(/^(927 E New Haven|605 S Palm|1384 Heritage Acres)/.test(a) && (a.includes('32901') ? a.includes('New Haven') : a.includes('32796') ? a.includes('Palm') : a.includes('Heritage')), `"${a}" keeps its own street, city and ZIP`);
+
+      const text = addressSearchText([{ text: toMarkdown(html), markdown: true }, { text: visibleHtmlText(html) }, ...structuredAddresses(html).map((t) => ({ text: t }))]);
+      const pageAddresses = [...structuredAddresses(html), ...extractStreetAddresses(visibleHtmlText(html))];
+      assert(structuredAddresses(html).includes('605 S Palm Ave, Titusville, FL 32796'), 'JSON-LD PostalAddress objects are read one address each');
+      assert(groundAddress('605 S Palm Ave, Titusville, FL 32796', text, pageAddresses) === '605 S Palm Ave, Titusville, FL 32796', 'an address written as one address is kept');
+      assert(groundAddress('605 S Palm Ave, Melbourne, FL 32901', text, pageAddresses) === undefined, 'street of one office with the city and ZIP of another is dropped');
+      assert(groundAddress('927 E New Haven Ave, Titusville, FL 32796', text, pageAddresses) === undefined, 'the reverse stitch is dropped');
+      assert(groundAddress('927 E New Haven Ave, Melbourne, FL 32901', text, pageAddresses)?.includes('#201') === true, 'a real address missing its suite is replaced by the page\'s own full address');
+      assert(groundAddress('2 Rochester, NY 14623', 'location 2 rochester ny 14623', []) === undefined, 'a number and a city with no street is not an address');
+    }
+
+    // =========================================================
+    out('--- 3. phone and font: only what the site writes or declares (reimerhvac.com) ---');
+    {
+      const html = fixture('reimerhvac.com.page');
+      assert(!/518\D{0,3}213\D{0,3}3773/.test(html), 'the real page does not carry (518) 213-3773');
+      const r = await scan('https://reimerhvac.com', html, {
+        business_name: 'Reimer',
+        phone: '(518) 213-3773',
+        fonts: ['Aktiv Grotesk', 'Montserrat Grotesk Roboto', 'Neue Aktiv', 'Roboto'],
+      }, 'HVAC, Plumbing, Drain & Electrical Services in Buffalo, NY | Reimer');
+      const phone = r.insights?.contact_public?.phone;
+      assert(phone !== '(518) 213-3773', `the phone that is not on the site is gone (got ${phone})`);
+      assert(!phone || isGroundedPhone(phone, html), `any phone kept is one the page writes (got ${phone})`);
+      const fonts = r.branding?.fonts ?? [];
+      assert(!fonts.some((f) => /Roboto|Montserrat|Neue Aktiv/.test(f)), `no font the CSS does not declare (got ${fonts.join(' | ')})`);
+      assert(fonts.includes('Aktiv Grotesk'), `a declared font is kept (got ${fonts.join(' | ')})`);
+
+      assert(isGroundedPhone('(716) 272-2371', html), 'a number written in a tel: link is grounded');
+      assert(isGroundedPhone('+1 518-310-2371', html), 'a number written with other separators is grounded');
+      assert(!isGroundedPhone('(518) 213-3773', 'ids 51821 and 33773 and 5182133 773 on the page'), 'digits scattered through the page are not a phone number');
+      assert(!isGroundedPhone('(518) 213-3773', '<svg viewBox="0 0 24 24"><path d="M518 213 3773 5182133773"/></svg><a href="tel:+15183102371">x</a>'), 'digits inside graphics data are not a phone number');
+      assert(!isGroundedPhone('(518) 213-3773', phoneEvidenceText('<img src="/uploads/518-213-3773.jpg"><script>var x="518.213.3773"</script><p>Call us</p>')), 'a number only in an image URL or a script is not a phone number');
+      assert(isGroundedPhone('(518) 213-3773', phoneEvidenceText('<script type="application/ld+json">{"telephone":"+1-518-213-3773"}</script>')), 'a structured-data telephone is grounded');
+      assert(isGroundedPhone('(518) 213-3773', phoneEvidenceText('<a href="tel:+15182133773">Call</a>')), 'a tel: link is grounded');
+      assert(isDeclaredFont('Aktiv Grotesk', 'a{font-family:"Aktiv Grotesk",sans-serif}'), 'a font-family value declares a font');
+      assert(isDeclaredFont('Open Sans', '<link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;700&display=swap" rel="stylesheet">'), 'a Google Fonts link declares a font');
+      assert(isDeclaredFont('Base Neue Trial', ':root{--wp--preset--font-family--base: Base Neue Trial, sans-serif}'), 'a font custom property declares a font');
+      assert(!isDeclaredFont('Grotesk Aktiv', 'a{font-family:"Aktiv Grotesk"}<p>Grotesk Aktiv</p>'), 'a garbled name made of declared words is not declared');
+    }
+  } finally {
+    console.log = origLog;
+    globalThis.fetch = realFetch;
+  }
+  console.log('[[SUITE-END]] sections=3');
+  process.exit(process.exitCode ?? 0);
+}
+
+main().catch((e) => { console.log = origLog; console.error(e); process.exit(1); });
