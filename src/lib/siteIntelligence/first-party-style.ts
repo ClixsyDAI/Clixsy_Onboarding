@@ -129,41 +129,63 @@ export async function readCapped(res: Response, maxBytes: number): Promise<strin
   return new TextDecoder().decode(bytes);
 }
 
+/** What happened to the direct fetch of the homepage, for the scan log. */
+export interface FirstPartyReport {
+  status?: number;
+  bytes?: number;
+  contentType?: string;
+  reason?: string;
+  ms?: number;
+}
+
 /** Fetches a first-party URL, following at most 3 redirects itself and re-checking the host, what it resolves to, and the site on every hop. */
-async function getText(url: string, site: string, deadline: number, maxBytes: number): Promise<{ url: string; text: string; type: string } | undefined> {
+async function getText(url: string, site: string, deadline: number, maxBytes: number, report?: FirstPartyReport): Promise<{ url: string; text: string; type: string } | undefined> {
+  const refuse = (reason: string) => { if (report) report.reason = reason; return undefined; };
   try {
     let current = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const u = new URL(current);
-      if (!/^https?:$/.test(u.protocol) || isPrivateHost(u.hostname) || !isFirstPartyHost(u.hostname, site)) return undefined;
-      if (!(await resolvesPublicly(u.hostname, deadline))) return undefined;
+      if (!/^https?:$/.test(u.protocol) || isPrivateHost(u.hostname) || !isFirstPartyHost(u.hostname, site)) return refuse(`host-refused:${u.hostname}`);
+      if (!(await resolvesPublicly(u.hostname, deadline))) return refuse(`dns-refused:${u.hostname}`);
       const res = await fetch(current, { headers: { 'user-agent': USER_AGENT, accept: 'text/html,text/css,*/*' }, signal: AbortSignal.timeout(Math.max(500, deadline - Date.now())), redirect: 'manual' });
+      if (report) report.status = res.status;
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
-        if (!location) return undefined;
+        if (!location) return refuse(`redirect-without-location:${res.status}`);
         current = new URL(location, current).href;
         continue;
       }
-      if (!res.ok) return undefined;
-      return { url: current, text: await readCapped(res, maxBytes), type: res.headers.get('content-type') ?? '' };
+      if (!res.ok) return refuse(`http-${res.status}`);
+      const text = await readCapped(res, maxBytes);
+      const type = res.headers.get('content-type') ?? '';
+      if (report) { report.bytes = text.length; report.contentType = type; }
+      return { url: current, text, type };
     }
-    return undefined;
-  } catch {
-    return undefined;
+    return refuse('too-many-redirects');
+  } catch (err) {
+    return refuse(`fetch-error:${(err as { name?: string } | null)?.name ?? 'unknown'}`);
   }
 }
 
 /** The homepage as served plus its own-domain stylesheets, or undefined when the served page can't be read. */
-export async function fetchFirstPartyStyle(pageUrl: string, budgetMs = STYLE_BUDGET_MS): Promise<string | undefined> {
+export async function fetchFirstPartyStyle(pageUrl: string, budgetMs = STYLE_BUDGET_MS, report?: FirstPartyReport): Promise<string | undefined> {
+  const started = Date.now();
+  const text = await readFirstPartyStyle(pageUrl, budgetMs, report);
+  if (report) { report.ms = Date.now() - started; if (!text && !report.reason) report.reason = 'unusable'; }
+  return text;
+}
+
+async function readFirstPartyStyle(pageUrl: string, budgetMs: number, report?: FirstPartyReport): Promise<string | undefined> {
   let site: URL;
-  try { site = new URL(pageUrl); } catch { return undefined; }
-  if (!/^https?:$/.test(site.protocol) || isPrivateHost(site.hostname)) return undefined;
+  try { site = new URL(pageUrl); } catch { if (report) report.reason = 'bad-url'; return undefined; }
+  if (!/^https?:$/.test(site.protocol) || isPrivateHost(site.hostname)) { if (report) report.reason = 'host-refused'; return undefined; }
   const base = siteName(site.hostname);
   const deadline = Date.now() + budgetMs;
 
-  const page = await getText(pageUrl, base, deadline, MAX_HTML_BYTES);
-  if (!page || !/html/i.test(page.type) || !/<head|<html/i.test(page.text)) return undefined;
-  if (/<title>[^<]*(?:attention required|just a moment|access denied)/i.test(page.text)) return undefined;
+  const page = await getText(pageUrl, base, deadline, MAX_HTML_BYTES, report);
+  if (!page) return undefined;
+  if (!/html/i.test(page.type) || !/<head|<html/i.test(page.text)) { if (report) report.reason = 'not-html'; return undefined; }
+  if (/<title>[^<]*(?:attention required|just a moment|access denied)/i.test(page.text)) { if (report) report.reason = 'challenge-page'; return undefined; }
 
   const hrefs: string[] = [];
   for (const m of page.text.matchAll(/<link\b[^>]*>/gi)) {
