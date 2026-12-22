@@ -7,7 +7,7 @@ import { generatePin, hashPin } from '@/lib/onboarding/pin';
 import { encryptPinForStorage } from '@/lib/onboarding/pin-envelope-write';
 import { isLikelyUrl } from '@/lib/onboarding/url-shape';
 import { sourcesForSave } from '@/lib/onboarding/answer-sources';
-import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
+import { databaseUnavailable, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 
 type Vertical = 'law_firm' | 'home_services' | 'other';
 
@@ -87,12 +87,16 @@ export async function POST(request: NextRequest) {
     // --- Ensure admin agency exists --------------------------------
     const ADMIN_AGENCY_ID = '00000000-0000-0000-0000-000000000001';
 
-    const { data: existingAgency } = await supabase
+    const { data: existingAgency, error: agencyReadError } = await supabase
       .from('agency_accounts')
       .select('id')
       .eq('id', ADMIN_AGENCY_ID)
       .single();
 
+    if (agencyReadError && !isNoRowError(agencyReadError)) {
+      console.error('Agency lookup error:', agencyReadError);
+      return databaseUnavailable();
+    }
     if (!existingAgency) {
       const { error: agencyError } = await supabase
         .from('agency_accounts')

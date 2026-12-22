@@ -16,7 +16,7 @@ import { sourcesForResubmit } from '@/lib/onboarding/answer-sources';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
 import type { VerticalId } from '@/lib/onboarding/steps';
-import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
+import { DatabaseError, databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 const ROUTE = 'POST /api/public/onboarding/resubmit';
 
@@ -141,10 +141,18 @@ export async function POST(request: NextRequest) {
         return databaseUnavailable();
       }
     }
+    // Order: copy every draft into the answers, then clear the drafts, then
+    // record the version. Each copy is an idempotent upsert of the same merge,
+    // so a failure at any step answers 503 and the client's retry re-reads the
+    // still-present drafts and converges. The version and audit rows are only
+    // written once the drafts are gone, so no version exists for a half-done run.
     const draftsCleared = await deleteDrafts(
       session.id,
       drafts.map((d) => d.step_key),
     );
+    if (!draftsCleared) {
+      return databaseUnavailable();
+    }
 
     const version = await recordOnboardingVersion({
       session,
@@ -161,7 +169,6 @@ export async function POST(request: NextRequest) {
         version,
         viaAmBypass: isAmBypass,
         changedFields: changes.map((c) => c.path),
-        ...(draftsCleared ? {} : { draftsNotCleared: true }),
       },
       {
         clientId: session.client_id,
@@ -194,23 +201,20 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// The answers as of the client's last submission, or null when they cannot be
-// read (conflict detection then falls back to the draft's own starting point).
+// The answers as of the client's last submission, or null when there is none.
+// A read failure throws: conflict detection must not be skipped silently.
 async function getLastSubmissionSnapshot(sessionId: string): Promise<AnswerSet | null> {
-  try {
-    const { data, error } = await createServiceRoleClient()
-      .from('onboarding_versions')
-      .select('version, snapshot')
-      .eq('session_id', sessionId)
-      .eq('kind', 'submission')
-      .order('version', { ascending: false })
-      .limit(1);
-    if (error || !data || data.length === 0) return null;
-    const latest = [...data].sort((a, b) => Number(b.version) - Number(a.version))[0];
-    return (latest.snapshot as AnswerSet | null) ?? null;
-  } catch {
-    return null;
-  }
+  const { data, error } = await createServiceRoleClient()
+    .from('onboarding_versions')
+    .select('version, snapshot')
+    .eq('session_id', sessionId)
+    .eq('kind', 'submission')
+    .order('version', { ascending: false })
+    .limit(1);
+  if (error) throw new DatabaseError(`submission snapshot read failed: ${error.code || 'no code'} ${error.message}`);
+  if (!data || data.length === 0) return null;
+  const latest = [...data].sort((a, b) => Number(b.version) - Number(a.version))[0];
+  return (latest.snapshot as AnswerSet | null) ?? null;
 }
 
 // One admin_activity_log row so an account manager can review the change.
