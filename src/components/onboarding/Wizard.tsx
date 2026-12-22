@@ -166,6 +166,8 @@ export default function Wizard({
   const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({});
   const [attempted, setAttempted] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [exitFailed, setExitFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
   // What the server already holds for each step (saved answers with drafts over
@@ -241,6 +243,7 @@ export default function Wizard({
   const pendingStepRef = useRef<number | null>(null);
   const pendingSubmitRef = useRef(false);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
+  const viewedStepKeyRef = useRef<string | undefined>(undefined);
   const [hasExited, setHasExited] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(sessionStatus === 'submitted' && !editMode);
   const [showWelcome, setShowWelcome] = useState(true);
@@ -695,6 +698,8 @@ export default function Wizard({
     setTouchedFields({});
     setAttempted(false);
     setLastSaved(null);
+    setExitFailed(false);
+    viewedStepKeyRef.current = steps[currentStepIndex]?.key;
   }, [currentStepIndex]);
 
   // The client has left a field: mark it used and show its own validation
@@ -735,7 +740,9 @@ export default function Wizard({
     const wasDirty = dirtyStepsRef.current.delete(savedKey);
     pendingSaveRef.current = false;
     setIsSaving(true);
+    setSavingKey(savedKey);
     setSaveError(null);
+    const stillViewing = () => viewedStepKeyRef.current === savedKey;
 
     try {
       const response = await fetch('/api/public/onboarding/save-step', {
@@ -758,7 +765,7 @@ export default function Wizard({
       const data = await response.json();
 
       if (!response.ok) {
-        if (data.validationErrors) {
+        if (data.validationErrors && stillViewing()) {
           setErrors(data.validationErrors);
         }
         throw new Error(data.error || 'Failed to save');
@@ -773,14 +780,15 @@ export default function Wizard({
         suggestedRef.current[savedKey] = new Set();
         setSuggestedVersion((v) => v + 1);
       }
-      setLastSaved(new Date());
+      if (stillViewing()) setLastSaved(new Date());
       return true;
     } catch (error) {
       if (wasDirty) dirtyStepsRef.current.add(savedKey);
-      setSaveError(error instanceof Error ? error.message : 'Failed to save. Please try again.');
+      if (stillViewing()) setSaveError(error instanceof Error ? error.message : 'Failed to save. Please try again.');
       return false;
     } finally {
       setIsSaving(false);
+      setSavingKey(null);
     }
   };
 
@@ -890,8 +898,10 @@ export default function Wizard({
   // Handle save and exit
   const handleSaveAndExit = async () => {
     pendingSaveRef.current = false;
+    setExitFailed(false);
     const saved = await saveStep(completedStepsState.includes(currentStep.key), true);
     if (saved) setHasExited(true);
+    else setExitFailed(true);
   };
 
   // Handle submit
@@ -1532,8 +1542,8 @@ export default function Wizard({
             </button>
 
             {/* Save Status Indicator */}
-            <div className="flex items-center gap-3">
-              {isSaving ? (
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              {isSaving && savingKey === currentStep.key ? (
                 <span className="flex items-center gap-2 text-sm text-[var(--muted)]">
                   <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
@@ -1558,6 +1568,11 @@ export default function Wizard({
                 >
                   Save and exit
                 </button>
+              )}
+              {exitFailed && saveError && (
+                <span role="alert" data-testid="save-exit-error" className="basis-full text-right text-sm text-[var(--red)]">
+                  {saveError}
+                </span>
               )}
             </div>
 
