@@ -468,7 +468,10 @@ async function main() {
       failWrites.add("admin_activity_log");
       db.onboarding_answer_drafts.push({ session_id: SESSION_ID, step_key: "business_overview", answers: { business_name: "Another Co", business_phone: "555-0101", physical_address: "1 Main St" } });
       const res = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
-      assert(res.status === 200 && answerOf("business_overview").business_name === "Another Co", "a failed log write never fails the resubmission");
+      assert(res.status === 503 && db.onboarding_answer_drafts.length === 1, "a review alert that cannot be written answers 503 and keeps the drafts");
+      failWrites.delete("admin_activity_log");
+      const retried = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(retried.status === 200 && answerOf("business_overview").business_name === "Another Co" && db.admin_activity_log.length === 1, "the retry succeeds and writes the alert");
     }
 
     section("7. versions: the AM link is recorded as 'am', a failing version write on a resubmission is a 503 the retry recovers, and it never fails an access save.");
@@ -684,7 +687,10 @@ async function main() {
       staffEdit("goals_strategy", "success_definition", "Staff goal");
       failWrites.add("admin_activity_log");
       const failed = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
-      assert(failed.status === 200, "a failed conflict log write never fails the resubmission");
+      assert(failed.status === 503 && db.onboarding_answer_drafts.length > 0, "a conflict alert that cannot be written answers 503 and keeps the drafts");
+      failWrites.delete("admin_activity_log");
+      const recovered = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(recovered.status === 200 && conflictRows().length === 1, "the retry succeeds and writes the conflict row");
 
       installStub();
       seed();

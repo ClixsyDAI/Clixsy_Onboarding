@@ -404,6 +404,13 @@ const scenarios: Scenario[] = [
     run: () => route(() => import('../app/api/public/onboarding/update-access/route'), 'POST', json(`${PUB}/update-access`, 'POST', { token: 't', answers: { has_youtube: 'yes' } })) },
   { name: 'public resubmit (with drafts)', kind: 'route', seed: () => ({ ...base('submitted'), onboarding_answer_drafts: [clone(DRAFT)] }),
     run: () => route(() => import('../app/api/public/onboarding/resubmit/route'), 'POST', json(`${PUB}/resubmit`, 'POST', { token: 't' })) },
+  { name: 'public resubmit (staff edit conflicts with the client draft)', kind: 'route',
+    seed: () => {
+      const t: Tables = { ...base('submitted'), onboarding_answer_drafts: [{ ...clone(DRAFT), answers: { ...PRIMARY, main_contact_title: 'Client Title' } }] };
+      t.onboarding_answers[0].answers = { ...PRIMARY, main_contact_title: 'Staff Title' };
+      return t;
+    },
+    run: () => route(() => import('../app/api/public/onboarding/resubmit/route'), 'POST', json(`${PUB}/resubmit`, 'POST', { token: 't' })) },
   { name: 'public resubmit (no submission version to compare with)', kind: 'route', seed: () => ({ ...base('submitted'), onboarding_versions: [], onboarding_answer_drafts: [clone(DRAFT)] }),
     run: () => route(() => import('../app/api/public/onboarding/resubmit/route'), 'POST', json(`${PUB}/resubmit`, 'POST', { token: 't' })),
     verify: (t) => assert.equal((t.onboarding_versions ?? []).length, 2, 'a base version is written before the resubmission version') },
@@ -475,23 +482,23 @@ const scenarios: Scenario[] = [
 // Keyed by scenario-name prefix and the call's table / method / select. An
 // optional `expect` asserts what the response says instead.
 // ---------------------------------------------------------------------------
-interface Quiet { scenario: RegExp; table: string; method?: string; select?: RegExp; occ?: number; reason: string; expect?: (r: any) => void }
+interface Quiet { scenario: RegExp; table: string; method?: string; select?: RegExp; occ?: number; reason: string; expect?: (r: any, logs: string[]) => void }
 const QUIET: Quiet[] = [
   { scenario: /./, table: 'onboarding_audit_events', method: 'POST', reason: 'audit rows are bookkeeping; recordAuditEvent logs its own failure and never fails the request' },
   { scenario: /^public (submit|update-access)/, table: 'rpc:record_onboarding_version', reason: 'the version-history row is written after the answers are saved. A missing submission version is rebuilt from the stored answers by the resubmit route before any merge (fail-closed there, covered by the resubmit scenarios), and access_update rows are never a merge base' },
   { scenario: /^public update-access/, table: 'onboarding_audit_events', method: 'HEAD', reason: 'hourly rate-limit counter read: fail-OPEN by design so a transient blip never locks a client out of fixing their access (nothing is written on the failing read)' },
   { scenario: /^admin refire-bridge/, table: 'onboarding_sessions', method: 'GET', select: /^submitted_at$/, reason: 'the sheet export re-reads submitted_at only to date the roster row; it falls back to the session value it already holds' },
   { scenario: /^admin scan-canary/, table: 'onboarding_site_intelligence', method: 'GET', select: /^\*$/, occ: 1, expect: (r) => assert.equal(r.body.ok, false, 'the canary says unhealthy'), reason: 'the scan reads its own record first; if that read fails the scan does not run, and the canary reports it as its own ok:false verdict (failure scan_failed) instead of a 503 because the verdict IS the probe answer' },
-  { scenario: /^admin scan-canary/, table: 'onboarding_site_intelligence', method: 'DELETE', reason: 'removing the throwaway canary record: a failure is logged with the record id and the verdict is unaffected' },
+  { scenario: /^admin scan-canary/, table: 'onboarding_site_intelligence', method: 'DELETE', expect: (_r, l) => assert.ok(l.some((x) => /could not delete the canary record gen-\d+/.test(x)), 'the canary logs the failed delete with the record id'), reason: 'removing the throwaway canary record: a failure is logged with the record id and the verdict is unaffected' },
 ];
 
 // ABSORBED: calls that are retried once. One failure changes nothing (the same
 // response and the same end state as a clean run); two in a row leave the
 // response unchanged and log an error naming the session or record.
-interface Absorbed { scenario: RegExp; table: string; method?: string; reason: string }
+interface Absorbed { scenario: RegExp; table: string; method?: string; reason: string; closed?: boolean }
 const ABSORBED: Absorbed[] = [
-  { scenario: /^public resubmit/, table: 'admin_activity_log', reason: 'review alerts are retried once, then logged at error level' },
-  { scenario: /^public resubmit/, table: 'clients', method: 'GET', reason: 'the workbook lookup belongs to the same retried unit as the alert insert' },
+  { scenario: /^public resubmit/, table: 'admin_activity_log', closed: true, reason: 'review alerts are retried once; if they still fail the route answers 503 before the drafts are cleared, so the retry rewrites them' },
+  { scenario: /^public resubmit/, table: 'clients', method: 'GET', closed: true, reason: 'the workbook lookup belongs to the same retried unit as the alert insert' },
   { scenario: /^admin scan-canary/, table: 'onboarding_site_intelligence', method: 'PATCH', reason: 'scan status writes are retried once, then the record is marked failed or the error is logged' },
 ];
 
@@ -537,7 +544,7 @@ function isFailureResult(s: Scenario, r: Awaited<ReturnType<Scenario['run']>>): 
   const x = r as { status: number; body: unknown; retryAfter?: string | null };
   const b = x.body as { error?: unknown; code?: unknown } | null;
   const shape = s.errorBody ? s.errorBody(b) : typeof b?.error === 'string' && typeof b?.code === 'string';
-  const ok = x.status === 503 && Number(x.retryAfter) > 0 && shape && !JSON.stringify(b).includes('detail');
+  const ok = x.status === 503 && Number(x.retryAfter) > 0 && shape && !JSON.stringify(b).includes('detail') && !JSON.stringify(b).includes('injected failure');
   return { is503: ok, detail: `${x.status} ${JSON.stringify(x.body)}` };
 }
 
@@ -579,6 +586,7 @@ async function main() {
     else assert.equal((clean as { status: number }).status, s.okStatus ?? 200, `${s.name}: the clean run answers ${s.okStatus ?? 200} (${JSON.stringify(clean)})`);
     assert.equal((clean as { afterError?: unknown }).afterError ?? null, null, `${s.name}: the after() work of a clean run does not throw`);
     s.verify?.(db.tables);
+    if (/refire/.test(s.name)) assert.ok(!JSON.stringify((clean as { body: unknown }).body).includes('DECODER'), `${s.name}: the body carries a code, not the raw upstream text`);
     if (s.expectNoDb) {
       assert.equal(n, 0, `${s.name}: makes no database call (${s.expectNoDb})`);
       matrix.push(`${s.name}: 0 calls (${s.expectNoDb})`);
@@ -624,18 +632,23 @@ async function main() {
 
         if (absorbed) {
           usedAbsorbed.add(absorbed);
-          assert.equal(statusOf(s, result), s.okStatus ?? 200, `${label}: a retried call must not change the response, got ${detail}`);
+          if (!(span > 1 && absorbed.closed)) assert.equal(statusOf(s, result), s.okStatus ?? 200, `${label}: a retried call must not change the response, got ${detail}`);
           if (span === 1) assert.equal(normalise(db.tables, true), cleanStateWithLogs, `${label}: one failure must be absorbed by the retry`);
-          else assert.ok(logs.some((l) => IDS.test(l)), `${label}: two failures in a row are not logged with the session or record id`);
+          else if (absorbed.closed) {
+            assert.ok(is503, `${label}: two failures in a row must answer 503, got ${detail}`);
+            assert.ok((db.tables.onboarding_answer_drafts ?? []).length > 0, `${label}: the drafts must still be there so the retry rewrites the alert`);
+            assert.ok(logs.some((l) => IDS.test(l)), `${label}: two failures in a row are not logged with the session or record id`);
+          } else assert.ok(logs.some((l) => IDS.test(l)), `${label}: two failures in a row are not logged with the session or record id`);
           continue;
         }
 
         const quiet = find(QUIET, s.name, failedCall);
         if (quiet) {
           usedQuiet.add(quiet);
-          quiet.expect?.(result);
+          quiet.expect?.(result, logs);
         } else {
           assert.ok(is503, `${label}: expected 503 / database-unavailable, got ${detail}`);
+          if (/site-intelligence analyze|scan-canary/.test(s.name)) assertScansSettled(label);
           const wroteBefore = callList.slice(0, k - 1).some((c) => c.method !== 'GET' && c.method !== 'HEAD' && c.phase === 'request');
           if (!wroteBefore && !s.parallelWrites) assert.equal(normalise(db.tables), initial, `${label}: data changed although nothing was written before the failing call`);
           if (!s.noConverge) {
