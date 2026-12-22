@@ -8,6 +8,8 @@
 //      is grounded as a whole (injury-attorneys.com)
 //   2. addresses: only an address the site writes as one address (andrewpickettlaw.com)
 //   3. phone and font: only what the site's HTML writes or declares (reimerhvac.com)
+//   4. fonts: only what the site itself serves, never a third-party widget's (andrewpickettlaw.com)
+//   5. phone: the site's main number beats a number found on one subpage (reimerhvac.com)
 
 process.env.FIRECRAWL_API_KEY = 'fc-test-key-not-real';
 
@@ -17,7 +19,7 @@ import { FirecrawlProvider } from './providers/firecrawl';
 import { groundAddress, addressSearchText, structuredAddresses, extractStreetAddresses, isDeclaredFont, isGroundedPhone, isGroundedSummary, phoneEvidenceText, visibleHtmlText } from './grounding';
 import { passesSummaryHygiene } from './extraction-sanitisers';
 
-console.log('[[SUITE-CONTRACT]] sections=3');
+console.log('[[SUITE-CONTRACT]] sections=5');
 
 const origLog = console.log;
 function assert(cond: boolean, label: string) {
@@ -41,15 +43,32 @@ function toMarkdown(html: string): string {
 }
 
 const realFetch = globalThis.fetch;
-async function scan(url: string, html: string, json: Record<string, unknown>, title: string) {
+interface ScanOptions {
+  /** What the site itself serves (page and stylesheets), by URL. Anything else answers like Firecrawl does. */
+  served?: Record<string, string>;
+  markdown?: string;
+  rawHtml?: string;
+  /** Pages the map lists, with the markdown Firecrawl returns for each. */
+  pages?: Record<string, string>;
+  /** Every URL the scan asked for. */
+  seen?: string[];
+}
+async function scan(url: string, html: string, json: Record<string, unknown>, title: string, opts: ScanOptions = {}) {
   let first = true;
-  globalThis.fetch = (async (input: unknown) => {
-    if (String(input).endsWith('/v2/map')) return new Response(JSON.stringify({ success: true, links: [] }), { status: 200 });
+  globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
+    const target = String(input);
+    opts.seen?.push(target);
+    if (opts.served && target in opts.served) {
+      if (opts.served[target].startsWith('redirect:')) return new Response(null, { status: 302, headers: { location: opts.served[target].slice(9) } });
+      return new Response(opts.served[target], { status: 200, headers: { 'content-type': target.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' } });
+    }
+    if (target.endsWith('/v2/map')) return new Response(JSON.stringify({ success: true, links: Object.keys(opts.pages ?? {}).map((u) => ({ url: u })) }), { status: 200 });
     if (first) {
       first = false;
-      return new Response(JSON.stringify({ success: true, data: { markdown: toMarkdown(html), rawHtml: html, metadata: { title, sourceURL: url }, json } }), { status: 200 });
+      return new Response(JSON.stringify({ success: true, data: { markdown: opts.markdown ?? toMarkdown(html), rawHtml: opts.rawHtml ?? html, metadata: { title, sourceURL: url }, json } }), { status: 200 });
     }
-    return new Response(JSON.stringify({ success: true, data: { markdown: '' } }), { status: 200 });
+    const pageUrl = init?.body ? (JSON.parse(init.body) as { url?: string }).url : undefined;
+    return new Response(JSON.stringify({ success: true, data: { markdown: (pageUrl && opts.pages?.[pageUrl]) || '' } }), { status: 200 });
   }) as typeof fetch;
   return new FirecrawlProvider().run(url);
 }
@@ -187,11 +206,72 @@ async function main() {
       assert(isDeclaredFont('Base Neue Trial', ':root{--wp--preset--font-family--base: Base Neue Trial, sans-serif}'), 'a font custom property declares a font');
       assert(!isDeclaredFont('Grotesk Aktiv', 'a{font-family:"Aktiv Grotesk"}<p>Grotesk Aktiv</p>'), 'a garbled name made of declared words is not declared');
     }
+
+    // =========================================================
+    out('--- 4. fonts: only what the site serves, never a third-party widget\'s (andrewpickettlaw.com) ---');
+    {
+      const served = fixture('andrewpickettlaw.com.served');
+      const css = readFileSync(fileURLToPath(new URL('./fixtures/andrewpickettlaw.com.css', import.meta.url)), 'utf8');
+      const widget = '<style>#fd-chat-tab .fd-header{font-family:"Open Sans",Arial,sans-serif;font-size:14px}</style><div id="fd-chat-tab"><div class="fd-header">Chat with us</div></div>';
+      const rendered = served.replace('</body>', `${widget}</body>`);
+      assert(isDeclaredFont('Open Sans', rendered) && !isDeclaredFont('Open Sans', served + css), 'the rendered page declares Open Sans only through the injected chat widget');
+      const r = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law', fonts: ['Open Sans', 'Archivo'] }, 'Melbourne Car Accident and Personal Injury Lawyer | Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': served, 'https://www.andrewpickettlaw.com/_astro/LeadFormRuntime.DMTIa47L.css': css },
+      });
+      const fonts = r.branding?.fonts ?? [];
+      assert(!fonts.includes('Open Sans'), `a font only a third-party widget injects is not the site's font (got ${fonts.join(' | ')})`);
+      assert(fonts.includes('Archivo'), `the font the site's own stylesheet declares is kept (got ${fonts.join(' | ')})`);
+      const det = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Melbourne Car Accident and Personal Injury Lawyer | Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': served, 'https://www.andrewpickettlaw.com/_astro/LeadFormRuntime.DMTIa47L.css': css },
+      });
+      const detFonts = det.branding?.fonts ?? [];
+      assert(!detFonts.includes('Open Sans'), `the CSS extractor does not report the widget's font either (got ${detFonts.join(' | ')})`);
+      assert(detFonts.includes('Archivo'), `the CSS extractor finds the site's own font in its stylesheet (got ${detFonts.join(' | ')})`);
+      const private1 = ['http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data/', 'http://localhost:8080/', 'https://evil.example.net/'];
+      for (const target of private1) {
+        const seen: string[] = [];
+        const via = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law', fonts: ['Archivo'] }, 'Andrew Pickett Law', {
+          served: { 'https://www.andrewpickettlaw.com': `redirect:${target}`, [target]: served },
+          seen,
+        });
+        assert(!seen.includes(target), `a redirect to ${target} is not followed`);
+        assert(via.insights?.brand_name === 'Andrew Pickett Law', `the scan still completes after a redirect to ${target} (got ${via.insights?.brand_name})`);
+      }
+      const hops: string[] = [];
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': 'redirect:https://www.andrewpickettlaw.com/a', 'https://www.andrewpickettlaw.com/a': 'redirect:https://www.andrewpickettlaw.com/b', 'https://www.andrewpickettlaw.com/b': 'redirect:https://www.andrewpickettlaw.com/c', 'https://www.andrewpickettlaw.com/c': 'redirect:https://www.andrewpickettlaw.com/d', 'https://www.andrewpickettlaw.com/d': served },
+        seen: hops,
+      });
+      assert(!hops.includes('https://www.andrewpickettlaw.com/d'), 'no more than 3 redirects are followed');
+      const blocked = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law', fonts: ['Open Sans'] }, 'Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': '<html><head><title>Attention Required! | Cloudflare</title></head></html>' },
+      });
+      assert(Array.isArray(blocked.branding?.fonts), 'a blocked fetch of the served page does not fail the scan');
+    }
+
+    // =========================================================
+    out('--- 5. phone: the main number beats a number found on one subpage (reimerhvac.com) ---');
+    {
+      const home = 'https://reimerhvac.com';
+      const maintenance = `${home}/maintenance/`;
+      const homeMarkdown = '# Reimer Heating, Cooling, Plumbing and Electrical\n\n[Call Now](tel:(716) 272-2371)\n\nReimer serves homeowners across Western New York with heating, cooling, plumbing and electrical repairs.\n';
+      const pages = { [`${home}/`]: '', [maintenance]: '# Maintenance plans\n\nJoin the Reimer maintenance plan. Call (518) 213-3773 Today to enrol in the plan.\n' };
+      const r = await scan(home, '<html><head><title>Reimer</title></head><body></body></html>', { business_name: 'Reimer' }, 'Reimer', { markdown: homeMarkdown, rawHtml: '', pages });
+      assert(r.insights?.contact_public?.phone === '(716) 272-2371', `the homepage's own number is the phone, not the one on /maintenance/ (got ${r.insights?.contact_public?.phone})`);
+
+      const homeOnlyOnSubpage = await scan(home, '<html><head><title>Reimer</title></head><body></body></html>', { business_name: 'Reimer' }, 'Reimer', { markdown: '# Reimer\n\nHeating and cooling across Western New York for homeowners.\n', rawHtml: '', pages });
+      assert(homeOnlyOnSubpage.insights?.contact_public?.phone === '(518) 213-3773', `a number from a subpage is the fallback when the homepage has none (got ${homeOnlyOnSubpage.insights?.contact_public?.phone})`);
+
+      const html = fixture('reimerhvac.com.page');
+      const noPhones = html.replace(/\+?1?[-.\s]?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g, '').replace(/tel:[^"]*/g, '#').replace('</html>', '<p>Licence 51855 and permit 50142</p></html>');
+      const scattered = await scan(home, noPhones, { business_name: 'Reimer', phone: '(518) 555-0142' }, 'Reimer');
+      assert(scattered.insights?.contact_public?.phone === undefined, `digits that only line up across separate numbers on the page are not the model's phone (got ${scattered.insights?.contact_public?.phone})`);
+    }
   } finally {
     console.log = origLog;
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=3');
+  console.log('[[SUITE-END]] sections=5');
   process.exit(process.exitCode ?? 0);
 }
 

@@ -31,6 +31,7 @@ function stubFetch(responder: Responder): Call[] {
   const calls: Call[] = [];
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
+    if (String((init?.headers as Record<string, string> | undefined)?.['user-agent'] ?? '').includes('ClixsyOnboardingScan')) return new Response('', { status: 404 });
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
     calls.push({
       url,
