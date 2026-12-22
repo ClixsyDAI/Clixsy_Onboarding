@@ -3,6 +3,7 @@ import type { Evidence } from '../schemas';
 import { getFirecrawlKey } from '../config';
 import { extractColorsFromHtml, extractFontsFromHtml } from '../branding-extractor';
 import { extractPhoneFromHtml } from '../phone-extractor';
+import { fetchFirstPartyStyle } from '../first-party-style';
 import { sanitiseBrandName, extractJsonLdName, extractSiteNames } from '../brand-name-sanitiser';
 import {
   sanitiseLocations,
@@ -375,6 +376,17 @@ function parseMarkdownForInsights(
   return { services, locations, phone, email, address, businessSummary };
 }
 
+/**
+ * The number the homepage itself gives: written in its text, else in a tel: link.
+ * Numbers found only on other pages come after this.
+ */
+function homepagePhone(markdown: string): string | undefined {
+  const written = visibleMarkdownText(markdown).match(/(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/)?.[0];
+  if (written) return written;
+  const digits = markdown.match(/tel:\s*([+()\d\s.%-]{10,20})/i)?.[1]?.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  return digits?.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : undefined;
+}
+
 /** The site's own description of itself: scrape metadata first, then the page's meta and og:description tags. */
 function siteDescriptions(html: string, fromMetadata: readonly string[]): string[] {
   const found = [...fromMetadata];
@@ -719,7 +731,10 @@ cms_platform per the schema.`,
     ];
     const pageAddresses = [...siteAddresses, ...extractStreetAddresses(pageVisibleText)];
     let addressText = addressSearchText(addressParts);
-    let phoneCorpus = [visibleMarkdownText(homepageMarkdown), phoneEvidenceText(homepageHtml), pageTitle, metaText].join('\n');
+    let phoneCorpus = [visibleMarkdownText(homepageMarkdown), ...[...homepageMarkdown.matchAll(/tel:\s*([+()\d\s.%-]{10,20})/gi)].map((m) => m[1]), phoneEvidenceText(homepageHtml), pageTitle, metaText].join('\n');
+
+    const firstPartyStyle = await fetchFirstPartyStyle(websiteUrl, Math.min(6_000, remainingMs()));
+    const fontSource = firstPartyStyle ?? homepageHtml;
 
     try {
       console.log(`[Firecrawl] json extraction keys=${homepageJson ? Object.keys(homepageJson).join(',') : 'none'}`);
@@ -804,7 +819,7 @@ cms_platform per the schema.`,
             if (typeof c === 'string' && grounded('brand_color', isGroundedColor(c, corpus))) colors.push(c);
           }
         }
-        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string' && grounded('font', isDeclaredFont(f, homepageHtml))) fonts.push(f); }
+        if (Array.isArray(d.fonts)) for (const f of d.fonts) { if (typeof f === 'string' && grounded('font', isDeclaredFont(f, fontSource))) fonts.push(f); }
 
         evidence.push({ source_url: websiteUrl, excerpt: `Structured extraction via Firecrawl /scrape json format` });
       }
@@ -877,7 +892,7 @@ cms_platform per the schema.`,
           locations = cleanParsedLocs;
           console.log(`[Firecrawl] Parsed ${locations.length} locations from markdown (after sanitise)`);
         }
-        if (!phone && parsed.phone) phone = parsed.phone;
+        if (!phone) phone = homepagePhone(homepageMarkdown) ?? parsed.phone;
         if (!email && parsed.email) email = parsed.email;
         if (!address && parsed.address) address = groundAddress(parsed.address, addressText, pageAddresses);
         if (!businessSummary && parsed.businessSummary && pageHasBodyBeyond(parsed.businessSummary, visibleMarkdownText(homepageMarkdown)) && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
@@ -968,7 +983,9 @@ cms_platform per the schema.`,
 
       try {
         const detColors = extractColorsFromHtml(homepageHtml);
-        const detFonts = extractFontsFromHtml(homepageHtml);
+        const declared = (list: ReturnType<typeof extractFontsFromHtml>) => list.filter((f) => isDeclaredFont(f.family, fontSource));
+        let detFonts = declared(extractFontsFromHtml(homepageHtml));
+        if (detFonts.length === 0 && firstPartyStyle) detFonts = declared(extractFontsFromHtml(firstPartyStyle));
         const seenColors = new Set(colors.map((c) => c.toLowerCase()));
         // Prepend deterministic results in order so the higher-confidence
         // theme-color / CSS-frequency hits land at the front of the array.
