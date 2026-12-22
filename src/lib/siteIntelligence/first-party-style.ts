@@ -5,6 +5,9 @@
  * managers, review badges) inject at run time; those are not the site's fonts.
  */
 
+import { promises as dns } from 'node:dns';
+import { isIP } from 'node:net';
+
 const STYLE_BUDGET_MS = 6_000;
 const MAX_HTML_BYTES = 2_000_000;
 const MAX_CSS_BYTES = 1_500_000;
@@ -25,13 +28,115 @@ function isPrivateHost(host: string): boolean {
 
 const MAX_REDIRECTS = 3;
 
-/** Fetches a first-party URL, following at most 3 redirects itself and re-checking the host and the site on every hop. */
+function ipv4Parts(addr: string): number[] | undefined {
+  const parts = addr.split('.').map(Number);
+  return parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? parts : undefined;
+}
+
+function isNonPublicV4(addr: string): boolean {
+  const p = ipv4Parts(addr);
+  if (!p) return true;
+  const [a, b, c] = p;
+  return a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 192 && b === 0 && c === 0)
+    || (a === 198 && (b === 18 || b === 19));
+}
+
+function expandV6(addr: string): number[] | undefined {
+  let a = addr.toLowerCase().split('%')[0];
+  const tail = a.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (tail) {
+    const v4 = ipv4Parts(tail[1]);
+    if (!v4) return undefined;
+    a = a.slice(0, -tail[1].length) + ((v4[0] << 8) | v4[1]).toString(16) + ':' + ((v4[2] << 8) | v4[3]).toString(16);
+  }
+  const halves = a.split('::');
+  if (halves.length > 2) return undefined;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return undefined;
+  const groups = [...head, ...Array(fill).fill('0'), ...rest].map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : undefined;
+}
+
+/** True for any address a public website must never resolve to: private, loopback, link-local, unique-local, multicast, unspecified, in IPv4 or IPv6 (including IPv4-mapped and NAT64 forms). */
+export function isNonPublicAddress(addr: string): boolean {
+  const family = isIP(addr);
+  if (family === 4) return isNonPublicV4(addr);
+  if (family !== 6) return true;
+  const g = expandV6(addr);
+  if (!g) return true;
+  const embedded = `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) return isNonPublicV4(embedded);
+  if (g[0] === 0x64 && g[1] === 0xff9b) return isNonPublicV4(embedded);
+  if (g[0] === 0x2002) return isNonPublicV4(`${g[1] >> 8}.${g[1] & 255}.${g[2] >> 8}.${g[2] & 255}`);
+  return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
+}
+
+export type HostResolver = (host: string) => Promise<string[]>;
+const systemResolver: HostResolver = async (host) => (await dns.lookup(host, { all: true })).map((r) => r.address);
+let resolveHost: HostResolver = systemResolver;
+/** Test seam: replaces the DNS lookup; call with no argument to restore it. */
+export function setHostResolver(resolver?: HostResolver): void {
+  resolveHost = resolver ?? systemResolver;
+}
+
+/** A host is fetched only when every address it resolves to is public. */
+async function resolvesPublicly(host: string, deadline: number): Promise<boolean> {
+  if (isIP(host.replace(/^\[|\]$/g, ''))) return !isNonPublicAddress(host.replace(/^\[|\]$/g, ''));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const addrs = await Promise.race([
+      resolveHost(host),
+      new Promise<never>((_r, reject) => { timer = setTimeout(() => reject(new Error('dns timeout')), Math.max(500, deadline - Date.now())); }),
+    ]);
+    return addrs.length > 0 && addrs.every((a) => !isNonPublicAddress(a));
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Reads at most maxBytes of the body and stops pulling from the connection after that. */
+export async function readCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return (await res.text()).slice(0, maxBytes);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const bytes = new Uint8Array(Math.min(total, maxBytes));
+  let at = 0;
+  for (const c of chunks) {
+    const part = c.subarray(0, Math.max(0, bytes.length - at));
+    bytes.set(part, at);
+    at += part.length;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/** Fetches a first-party URL, following at most 3 redirects itself and re-checking the host, what it resolves to, and the site on every hop. */
 async function getText(url: string, site: string, deadline: number, maxBytes: number): Promise<{ url: string; text: string; type: string } | undefined> {
   try {
     let current = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const u = new URL(current);
       if (!/^https?:$/.test(u.protocol) || isPrivateHost(u.hostname) || !isFirstPartyHost(u.hostname, site)) return undefined;
+      if (!(await resolvesPublicly(u.hostname, deadline))) return undefined;
       const res = await fetch(current, { headers: { 'user-agent': USER_AGENT, accept: 'text/html,text/css,*/*' }, signal: AbortSignal.timeout(Math.max(500, deadline - Date.now())), redirect: 'manual' });
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
@@ -40,7 +145,7 @@ async function getText(url: string, site: string, deadline: number, maxBytes: nu
         continue;
       }
       if (!res.ok) return undefined;
-      return { url: current, text: (await res.text()).slice(0, maxBytes), type: res.headers.get('content-type') ?? '' };
+      return { url: current, text: await readCapped(res, maxBytes), type: res.headers.get('content-type') ?? '' };
     }
     return undefined;
   } catch {

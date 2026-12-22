@@ -18,8 +18,9 @@ import { fileURLToPath } from 'node:url';
 import { FirecrawlProvider } from './providers/firecrawl';
 import { groundAddress, addressSearchText, structuredAddresses, extractStreetAddresses, isDeclaredFont, isGroundedPhone, isGroundedSummary, phoneEvidenceText, visibleHtmlText } from './grounding';
 import { passesSummaryHygiene } from './extraction-sanitisers';
+import { isNonPublicAddress, readCapped, setHostResolver } from './first-party-style';
 
-console.log('[[SUITE-CONTRACT]] sections=5');
+console.log('[[SUITE-CONTRACT]] sections=7');
 
 const origLog = console.log;
 function assert(cond: boolean, label: string) {
@@ -42,16 +43,35 @@ function toMarkdown(html: string): string {
     .replace(/\n{3,}/g, '\n\n');
 }
 
+/** What the stubbed resolver answers; any other host is public. */
+const PRIVATE_HOSTS: Record<string, string[]> = {
+  'rebind.example': ['127.0.0.1'],
+  'loopback6.example': ['::1'],
+  'mapped.example': ['::ffff:127.0.0.1'],
+  'mappedhex.example': ['::ffff:7f00:1'],
+  'ula.example': ['fd12:3456::1'],
+  'linklocal.example': ['fe80::1'],
+  'mixed.example': ['93.184.216.34', '10.0.0.1'],
+  'unspecified.example': ['0.0.0.0'],
+  'unspecified6.example': ['::'],
+  'metadata.example': ['169.254.169.254'],
+  'cgnat.example': ['100.64.0.1'],
+  'lan.example': ['192.168.1.20'],
+  'internal.andrewpickettlaw.com': ['10.1.2.3'],
+};
+
 const realFetch = globalThis.fetch;
 interface ScanOptions {
   /** What the site itself serves (page and stylesheets), by URL. Anything else answers like Firecrawl does. */
-  served?: Record<string, string>;
+  served?: Record<string, string | (() => Response)>;
   markdown?: string;
   rawHtml?: string;
   /** Pages the map lists, with the markdown Firecrawl returns for each. */
   pages?: Record<string, string>;
   /** Every URL the scan asked for. */
   seen?: string[];
+  /** The init each direct request to the site was made with. */
+  inits?: Array<{ url: string; redirect?: string }>;
 }
 async function scan(url: string, html: string, json: Record<string, unknown>, title: string, opts: ScanOptions = {}) {
   let first = true;
@@ -59,8 +79,11 @@ async function scan(url: string, html: string, json: Record<string, unknown>, ti
     const target = String(input);
     opts.seen?.push(target);
     if (opts.served && target in opts.served) {
-      if (opts.served[target].startsWith('redirect:')) return new Response(null, { status: 302, headers: { location: opts.served[target].slice(9) } });
-      return new Response(opts.served[target], { status: 200, headers: { 'content-type': target.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' } });
+      opts.inits?.push({ url: target, redirect: (init as { redirect?: string } | undefined)?.redirect });
+      const entry = opts.served[target];
+      if (typeof entry === 'function') return entry();
+      if (entry.startsWith('redirect:')) return new Response(null, { status: 302, headers: { location: entry.slice(9) } });
+      return new Response(entry, { status: 200, headers: { 'content-type': target.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' } });
     }
     if (target.endsWith('/v2/map')) return new Response(JSON.stringify({ success: true, links: Object.keys(opts.pages ?? {}).map((u) => ({ url: u })) }), { status: 200 });
     if (first) {
@@ -74,6 +97,7 @@ async function scan(url: string, html: string, json: Record<string, unknown>, ti
 }
 
 async function main() {
+  setHostResolver(async (host) => PRIVATE_HOSTS[host] ?? ['93.184.216.34']);
   console.log = () => {};
   const out = (...a: unknown[]) => origLog(...a);
   console.warn = () => {};
@@ -267,11 +291,73 @@ async function main() {
       const scattered = await scan(home, noPhones, { business_name: 'Reimer', phone: '(518) 555-0142' }, 'Reimer');
       assert(scattered.insights?.contact_public?.phone === undefined, `digits that only line up across separate numbers on the page are not the model's phone (got ${scattered.insights?.contact_public?.phone})`);
     }
+
+    // =========================================================
+    out('--- 6. phone: the served homepage is read when Firecrawl\'s copy lacks the header (reimerhvac.com) ---');
+    {
+      const home = 'https://reimerhvac.com';
+      const html = fixture('reimerhvac.com.page');
+      const pages = { [`${home}/`]: '', [`${home}/maintenance/`]: '# Maintenance plans\n\nJoin the Reimer maintenance plan. Call (518) 213-3773 Today to enrol in the plan.\n' };
+      const noHeader = { markdown: '# Reimer Heating, Cooling, Plumbing and Electrical\n\nReimer serves homeowners across Western New York with heating, cooling, plumbing and electrical repairs.\n', rawHtml: '<html><head><title>Reimer</title></head><body><main><h1>Reimer</h1></main></body></html>', pages };
+      const r = await scan(home, noHeader.rawHtml, { business_name: 'Reimer' }, 'Reimer', { ...noHeader, served: { [home]: html } });
+      assert(r.insights?.contact_public?.phone === '(716) 272-2371', `a homepage whose Firecrawl copy has no header gives the number in the served header, not the one on /maintenance/ (got ${r.insights?.contact_public?.phone})`);
+      const none = await scan(home, noHeader.rawHtml, { business_name: 'Reimer' }, 'Reimer', { ...noHeader, served: { [home]: '<html><head><title>Reimer</title></head><body><p>Heating and cooling.</p></body></html>' } });
+      assert(none.insights?.contact_public?.phone === '(518) 213-3773', `a subpage number still wins when neither copy of the homepage has one (got ${none.insights?.contact_public?.phone})`);
+      const visible = await scan(home, '<html><head><title>Reimer</title></head><body></body></html>', { business_name: 'Reimer' }, 'Reimer', { markdown: '# Reimer\n\n[Call Now](tel:+17162722371)\n\nOffice line (585) 466-2180 for service across Western New York homes.\n', rawHtml: '' });
+      assert(visible.insights?.contact_public?.phone === '(585) 466-2180', `a number the homepage writes out beats the target of a tel: link (got ${visible.insights?.contact_public?.phone})`);
+    }
+
+    // =========================================================
+    out('--- 7. the direct fetch of the site: DNS-resolved private hosts, redirects, body size ---');
+    {
+      const served = fixture('andrewpickettlaw.com.served');
+      const rendered = served;
+      for (const host of Object.keys(PRIVATE_HOSTS).filter((h) => !h.startsWith('internal.'))) {
+        const url = `https://${host}`;
+        const seen: string[] = [];
+        const r = await scan(url, rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', { served: { [url]: served }, seen });
+        assert(!seen.includes(url), `a host that resolves to ${PRIVATE_HOSTS[host].join(' and ')} (${host}) is never fetched`);
+        assert(!!r.insights?.brand_name, `the scan still completes for ${host} (got ${r.insights?.brand_name})`);
+      }
+      const ok: string[] = [];
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', { served: { 'https://www.andrewpickettlaw.com': served }, seen: ok });
+      assert(ok.includes('https://www.andrewpickettlaw.com'), 'a host that resolves to a public address is fetched');
+      const hop: string[] = [];
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', { served: { 'https://www.andrewpickettlaw.com': 'redirect:https://internal.andrewpickettlaw.com/', 'https://internal.andrewpickettlaw.com/': served }, seen: hop });
+      assert(!hop.includes('https://internal.andrewpickettlaw.com/'), 'a redirect to a same-site name that resolves to a private address is not followed');
+      for (const a of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.0.1', '169.254.169.254', '0.0.0.0', '100.64.0.1', '224.0.0.1', '::', '::1', 'fe80::1', 'fc00::1', 'fd12::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '::ffff:a00:1', '64:ff9b::7f00:1', '2002:7f00:1::', 'not an address']) {
+        assert(isNonPublicAddress(a), `${a} is refused`);
+      }
+      for (const a of ['93.184.216.34', '8.8.8.8', '172.32.0.1', '100.63.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8']) {
+        assert(!isNonPublicAddress(a), `${a} is allowed`);
+      }
+
+      const inits: Array<{ url: string; redirect?: string }> = [];
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': served, 'https://www.andrewpickettlaw.com/_astro/LeadFormRuntime.DMTIa47L.css': '/* css */' },
+        inits,
+      });
+      assert(inits.length >= 2 && inits.every((i) => i.redirect === 'manual'), `the page and its stylesheet are fetched with redirect: 'manual' (got ${JSON.stringify(inits.map((i) => i.redirect))})`);
+
+      let pulled = 0;
+      const big = () => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new TextEncoder().encode(pulled === 1 ? `<html><head><title>x</title></head><body>${'a'.repeat(65_000)}` : 'a'.repeat(65_536)));
+          if (pulled >= 400) controller.close();
+        },
+      }), { status: 200, headers: { 'content-type': 'text/html' } });
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', { served: { 'https://www.andrewpickettlaw.com': big } });
+      assert(pulled > 0 && pulled <= 40, `a page far over the size cap is not read to the end (read ${pulled} of 400 chunks)`);
+      const capped = await readCapped(new Response('abcdefghij'), 4);
+      assert(capped === 'abcd', `readCapped keeps only the first bytes (got ${JSON.stringify(capped)})`);
+    }
   } finally {
     console.log = origLog;
+    setHostResolver();
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=5');
+  console.log('[[SUITE-END]] sections=7');
   process.exit(process.exitCode ?? 0);
 }
 
