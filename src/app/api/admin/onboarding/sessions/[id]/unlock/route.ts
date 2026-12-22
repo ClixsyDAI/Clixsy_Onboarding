@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
+import { databaseUnavailable, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 import { adminUnlockUpdate } from '@/lib/onboarding/pin';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
 
@@ -50,7 +51,11 @@ export async function POST(
       .eq('id', id)
       .single();
 
-    if (existingErr || !existing) {
+    if (existingErr && !isNoRowError(existingErr)) {
+      console.error('PIN unlock lookup error:', existingErr);
+      return databaseUnavailable();
+    }
+    if (!existing) {
       return NextResponse.json(
         { error: 'Session not found' },
         { status: 404 }
@@ -75,15 +80,13 @@ export async function POST(
 
     if (updateErr) {
       console.error('PIN unlock update error:', updateErr);
-      return NextResponse.json(
-        { error: 'Failed to unlock session: ' + updateErr.message },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Error unlocking session:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

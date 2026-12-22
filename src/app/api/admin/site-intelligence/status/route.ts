@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSiteIntelligence } from '@/lib/siteIntelligence/analyze';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -13,7 +14,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const record = await getSiteIntelligence(recordId);
+    const record = await getSiteIntelligence(recordId, { failOnError: true });
 
     if (!record) {
       return NextResponse.json(
@@ -48,6 +49,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error fetching analysis status:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -4,6 +4,7 @@ import { validateStepDataForVersion, getStepsForVersion } from '@/lib/onboarding
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { normaliseSeoTargetingAnswers } from '@/lib/onboarding/gbp-normalise';
 import { sourcesForSave } from '@/lib/onboarding/answer-sources';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 export async function POST(request: NextRequest) {
   try {
@@ -87,7 +88,7 @@ export async function POST(request: NextRequest) {
 
     if (isEditAfterSubmit) {
       // Never onboarding_answers, status or current_step.
-      const [storedRows, existingDrafts] = await Promise.all([getSessionAnswers(session.id), getSessionDrafts(session.id)]);
+      const [storedRows, existingDrafts] = await Promise.all([getSessionAnswers(session.id, { failOnError: true }), getSessionDrafts(session.id)]);
       const base =
         existingDrafts.find((d) => d.step_key === stepKey)?.base ??
         (storedRows.find((r) => r.step_key === stepKey)?.answers as Record<string, unknown> | undefined) ??
@@ -103,10 +104,7 @@ export async function POST(request: NextRequest) {
         sourcesForSave(storedSources, answerSources, effectiveAnswers, isAmBypass),
       );
       if (!savedDraft) {
-        return NextResponse.json(
-          { error: 'Failed to save answers' },
-          { status: 500 }
-        );
+        return databaseUnavailable();
       }
       return NextResponse.json({
         success: true,
@@ -116,7 +114,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Upsert the answer
-    const storedRows = await getSessionAnswers(session.id);
+    const storedRows = await getSessionAnswers(session.id, { failOnError: true });
     const savedAnswer = await upsertAnswer(
       session.id,
       stepKey,
@@ -127,10 +125,7 @@ export async function POST(request: NextRequest) {
     );
 
     if (!savedAnswer) {
-      return NextResponse.json(
-        { error: 'Failed to save answers' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // Update session current step if completed and moving forward
@@ -175,6 +170,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error saving step:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import { pageSpeedUnavailableMessage, type PageSpeedFailureReason } from '@/lib/siteIntelligence/pagespeed-message';
 
 interface SiteIntelligenceData {
   id: string;
@@ -36,6 +37,7 @@ interface SiteIntelligenceData {
     accessibility_score?: number;
     seo_score?: number;
     pagespeed_unavailable?: boolean;
+    pagespeed_unavailable_reason?: PageSpeedFailureReason;
   };
   prefill_count: number;
   autofill_count: number;
@@ -416,7 +418,7 @@ export default function SiteIntelligencePanel({
         {metrics?.pagespeed_unavailable && metrics.performance_score === undefined && (
           <div>
             <h4 className="text-xs font-semibold text-[var(--muted)] uppercase mb-2">Quick Technical Snapshot</h4>
-            <p className="text-xs text-[var(--muted)]">PageSpeed scores unavailable for this scan. Google&apos;s PageSpeed service did not answer in time; re-run the analysis to try again.</p>
+            <p className="text-xs text-[var(--muted)]">PageSpeed scores unavailable for this scan. {pageSpeedUnavailableMessage(metrics.pagespeed_unavailable_reason)}</p>
           </div>
         )}
 

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
+import { databaseUnavailable, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 import { computeAccessChecklist, generateMissingAccessText, AnswersByStep } from '@/lib/onboarding/accessChecklist';
 import { computeAccessChecklistV2 } from '@/lib/onboarding/accessChecklist-v2';
 
@@ -49,6 +50,10 @@ export async function GET(
       .eq('id', id)
       .single();
 
+    if (sessionError && !isNoRowError(sessionError)) {
+      console.error('Error fetching session:', sessionError);
+      return databaseUnavailable();
+    }
     if (sessionError) {
       console.error('Error fetching session:', sessionError);
       return NextResponse.json(
@@ -76,6 +81,7 @@ export async function GET(
 
     if (answersError) {
       console.error('Error fetching answers:', answersError);
+      return databaseUnavailable();
     }
 
     // Build answers by step for access checklist
@@ -106,6 +112,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -128,6 +135,10 @@ export async function DELETE(
       .eq('id', id)
       .single();
 
+    if (sessionFetchError && !isNoRowError(sessionFetchError)) {
+      console.error('Error fetching session:', sessionFetchError);
+      return databaseUnavailable();
+    }
     if (sessionFetchError) {
       console.error('Error fetching session:', sessionFetchError);
       return NextResponse.json(
@@ -146,10 +157,7 @@ export async function DELETE(
 
     if (answersError) {
       console.error('Error deleting answers:', answersError);
-      return NextResponse.json(
-        { error: 'Failed to delete session answers' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // Delete the session
@@ -160,10 +168,7 @@ export async function DELETE(
 
     if (sessionError) {
       console.error('Error deleting session:', sessionError);
-      return NextResponse.json(
-        { error: 'Failed to delete session' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // Delete the client (each client has one session in this tool)
@@ -182,6 +187,7 @@ export async function DELETE(
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Error:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

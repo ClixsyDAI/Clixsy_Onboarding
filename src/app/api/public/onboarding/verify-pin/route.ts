@@ -12,6 +12,7 @@ import {
   cookieOptions,
   PIN_COOKIE_NAME,
 } from '@/lib/onboarding/pin-cookie';
+import { databaseUnavailable, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 
 /**
  * POST /api/public/onboarding/verify-pin
@@ -43,7 +44,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
 
-  const supabase = createServiceRoleClient();
+  let supabase: ReturnType<typeof createServiceRoleClient>;
+  try {
+    supabase = createServiceRoleClient();
+  } catch (err) {
+    if (isDatabaseFailure(err)) return databaseUnavailable();
+    throw err;
+  }
 
   // Fetch the session by token. Service role bypasses RLS so we can read
   // pin_hash without leaking it to the client.
@@ -53,7 +60,11 @@ export async function POST(request: NextRequest) {
     .eq('token', token)
     .single();
 
-  if (sessionErr || !session) {
+  if (sessionErr && !isNoRowError(sessionErr)) {
+    console.error('verify-pin: session lookup failed', sessionErr);
+    return databaseUnavailable();
+  }
+  if (!session) {
     // Token not found — keep the response generic. Pretend it's just
     // another wrong-PIN so token-hunting attackers can't enumerate.
     return NextResponse.json(
@@ -113,7 +124,7 @@ export async function POST(request: NextRequest) {
 
   if (updateErr) {
     console.error('verify-pin: failed to persist attempt state', updateErr);
-    return NextResponse.json({ error: 'Internal error' }, { status: 500 });
+    return databaseUnavailable();
   }
 
   if (!ok) {

@@ -3,6 +3,7 @@ import { cookies } from 'next/headers';
 import { createServiceRoleClient } from '@/lib/supabase/server';
 import { verifySessionCookie, PIN_COOKIE_NAME } from '@/lib/onboarding/pin-cookie';
 import { verifyAmBypass, AM_BYPASS_HEADER } from '@/lib/onboarding/am-bypass';
+import { databaseUnavailable, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 
 /**
  * POST /api/public/onboarding/mark-welcome-seen
@@ -29,14 +30,24 @@ export async function POST(request: NextRequest) {
   const token = typeof body.token === 'string' ? body.token : '';
   if (!token) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
 
-  const supabase = createServiceRoleClient();
+  let supabase: ReturnType<typeof createServiceRoleClient>;
+  try {
+    supabase = createServiceRoleClient();
+  } catch (err) {
+    if (isDatabaseFailure(err)) return databaseUnavailable();
+    throw err;
+  }
 
   const { data: session, error: sessionErr } = await supabase
     .from('onboarding_sessions')
     .select('id, pin_hash')
     .eq('token', token)
     .single();
-  if (sessionErr || !session) {
+  if (sessionErr && !isNoRowError(sessionErr)) {
+    console.error('mark-welcome-seen: session lookup failed', sessionErr);
+    return databaseUnavailable();
+  }
+  if (!session) {
     return NextResponse.json({ error: 'Session not found' }, { status: 404 });
   }
 
@@ -65,7 +76,7 @@ export async function POST(request: NextRequest) {
     .eq('id', session.id);
   if (updateErr) {
     console.error('mark-welcome-seen: update failed', updateErr);
-    return NextResponse.json({ error: 'Internal error' }, { status: 500 });
+    return databaseUnavailable();
   }
 
   return NextResponse.json({ success: true });

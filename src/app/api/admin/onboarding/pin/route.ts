@@ -19,6 +19,7 @@ import {
   withDeadline,
   SUPABASE_READ_TIMEOUT_MS_AFTER,
 } from "@/lib/supabase/server";
+import { RETRY_AFTER_SECONDS } from "@/lib/supabase/db-failure";
 
 /**
  * POST /api/admin/onboarding/pin
@@ -97,6 +98,14 @@ function jsonError(status: number, reason: string, extra?: Record<string, unknow
   return NextResponse.json({ ok: false, reason, ...extra }, { status });
 }
 
+// A database failure: 503 and a retry hint, in this route's own body shape.
+function jsonDatabaseUnavailable(reason: string, extra?: Record<string, unknown>) {
+  return NextResponse.json(
+    { ok: false, reason, ...extra },
+    { status: 503, headers: { "Retry-After": String(RETRY_AFTER_SECONDS) } },
+  );
+}
+
 export async function POST(request: NextRequest) {
   // ---- 1. AUTH, before anything else touches the database. -----------------
   const auth = requireBearerToken(request);
@@ -155,7 +164,7 @@ export async function POST(request: NextRequest) {
         succeeded: "nothing was revealed; this deployment cannot reach Supabase",
       })}`,
     );
-    return jsonError(500, "supabase_client_unavailable", {
+    return jsonDatabaseUnavailable("supabase_client_unavailable", {
       detail:
         "This deployment is missing its Supabase configuration. This says nothing " +
         "about the session, and regenerating will not help.",
@@ -210,7 +219,7 @@ export async function POST(request: NextRequest) {
         succeeded: "nothing was revealed; the session read did not settle",
       })}`,
     );
-    return jsonError(504, "session_read_timeout", {
+    return jsonDatabaseUnavailable("session_read_timeout", {
       detail: "The database did not answer in time. Nothing was revealed. Retry.",
     });
   }
@@ -227,7 +236,7 @@ export async function POST(request: NextRequest) {
         message: String(readError.message ?? "").slice(0, 300),
       })}`,
     );
-    return jsonError(500, "session_read_failed");
+    return jsonDatabaseUnavailable("session_read_failed");
   }
   if (!row) return jsonError(404, "session_not_found");
 
@@ -455,7 +464,7 @@ export async function POST(request: NextRequest) {
         succeeded: "nothing was revealed; no PIN left this endpoint",
       })}`,
     );
-    return jsonError(500, "audit_write_failed", {
+    return jsonDatabaseUnavailable("audit_write_failed", {
       detail: "The reveal was not recorded, so no PIN was returned. Retry.",
     });
   }

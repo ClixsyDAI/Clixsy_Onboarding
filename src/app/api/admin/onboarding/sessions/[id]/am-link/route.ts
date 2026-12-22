@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
 import { signAmBypass } from '@/lib/onboarding/am-bypass';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 /**
  * POST /api/admin/onboarding/sessions/[id]/am-link
@@ -58,10 +59,8 @@ export async function POST(
       .maybeSingle();
 
     if (error) {
-      return NextResponse.json(
-        { error: 'Database error: ' + error.message },
-        { status: 500 }
-      );
+      console.error('[am-link] session lookup failed:', error);
+      return databaseUnavailable();
     }
     if (!session) {
       return NextResponse.json(
@@ -76,6 +75,7 @@ export async function POST(
     );
   } catch (error) {
     console.error('[am-link] error:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

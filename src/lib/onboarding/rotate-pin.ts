@@ -37,6 +37,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { generatePin, hashPin } from "./pin";
 import { encryptPinForStorage } from "./pin-envelope-write";
+import { isNoRowError } from "@/lib/supabase/db-failure";
 
 export type RotatePinResult =
   | { kind: "ok"; pin: string }
@@ -66,7 +67,13 @@ export async function rotatePin(
     .eq("id", sessionId)
     .single();
 
-  if (existingErr || !existing) {
+  if (existingErr && !isNoRowError(existingErr)) {
+    return {
+      kind: "error",
+      message: `Failed to read session: ${existingErr.message}`,
+    };
+  }
+  if (!existing) {
     return { kind: "not_found" };
   }
 

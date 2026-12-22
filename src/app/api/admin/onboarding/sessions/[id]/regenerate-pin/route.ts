@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
 import { rotatePin } from '@/lib/onboarding/rotate-pin';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 /**
  * POST /api/admin/onboarding/sessions/[id]/regenerate-pin
@@ -58,15 +59,13 @@ export async function POST(
     }
     if (result.kind === 'error') {
       console.error('PIN regenerate failed:', result.message);
-      return NextResponse.json(
-        { error: result.message },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     return NextResponse.json({ success: true, pin: result.pin });
   } catch (error) {
     console.error('Error regenerating PIN:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

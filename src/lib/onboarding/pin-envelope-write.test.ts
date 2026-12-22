@@ -97,7 +97,7 @@ function makeFakeSupabase(row: Record<string, unknown> | null) {
         eq: () => ({
           single: async () =>
             row === null
-              ? { data: null, error: { message: 'no rows returned' } }
+              ? { data: null, error: { code: 'PGRST116', message: 'no rows returned' } }
               : { data: row, error: null },
         }),
       }),

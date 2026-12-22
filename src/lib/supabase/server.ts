@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { DRAFT_BASE_KEY } from '@/lib/onboarding/merge-draft';
+import { DatabaseError } from '@/lib/supabase/db-failure';
 
 // Server-side Supabase client with service role for bypassing RLS
 // ONLY use this on the server side for public token-based access
@@ -138,7 +139,7 @@ export async function getSessionByToken(
 
   if (error) {
     if (error.code === 'PGRST116') return null;
-    throw new Error(`session lookup failed: ${error.code || 'no code'} ${error.message}`);
+    throw new DatabaseError(`session lookup failed: ${error.code || 'no code'} ${error.message}`);
   }
   if (!data) return null;
 
@@ -159,6 +160,8 @@ export async function getSessionAnswers(
   opts?: {
     /** Bound the read. Omitted = unbounded, i.e. the request-path behaviour. */
     timeoutMs?: number;
+    /** Reject on a read error instead of resolving []; for request paths that must not act on "could not read". */
+    failOnError?: boolean;
     /** When given, a failure is reported as one tagged, structured line. */
     readFailure?: {
       tag: string;
@@ -199,6 +202,7 @@ export async function getSessionAnswers(
     } else {
       console.error('Error fetching answers:', error);
     }
+    if (opts?.failOnError) throw new DatabaseError(`answers read failed: ${error.code || 'no code'} ${error.message}`);
     return [];
   }
 
@@ -294,7 +298,7 @@ export async function getSessionDrafts(sessionId: string): Promise<OnboardingAns
     .from('onboarding_answer_drafts')
     .select('session_id, step_key, answers, answer_sources, updated_at')
     .eq('session_id', sessionId);
-  if (error) throw new Error(`drafts read failed: ${error.message}`);
+  if (error) throw new DatabaseError(`drafts read failed: ${error.message}`);
   return (data || []).map((row) => {
     const { [DRAFT_BASE_KEY]: base, ...answers } = (row.answers || {}) as Record<string, unknown>;
     return {
@@ -1276,8 +1280,8 @@ export function withDeadline<T>(
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       // REJECT FIRST, THEN ABORT. Aborting can cause `work` to settle, and a
-      // callee that swallows its own abort (getSessionByToken returns null on
-      // any error) would then RESOLVE — turning "Supabase never answered" into
+      // callee that swallows its own abort (one that maps any error to null)
+      // would then RESOLVE — turning "Supabase never answered" into
       // "no such session", i.e. a 404 where the route must fail closed. The
       // race is settled before the abort can produce that, so the outcome is
       // deterministic rather than a microtask ordering accident.

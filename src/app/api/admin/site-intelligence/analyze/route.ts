@@ -11,6 +11,7 @@ import {
   getSessionScanLink,
 } from '@/lib/siteIntelligence/analyze';
 import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 // Allow up to 300 seconds (Vercel's platform max) for Firecrawl crawl
 // + LLM extraction + PageSpeed. Historical median for client sites is
@@ -114,6 +115,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error starting analysis:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

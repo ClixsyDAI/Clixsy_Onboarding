@@ -5685,7 +5685,7 @@ async function run(): Promise<void> {
     );
     assert(
       postSlot.threw === false &&
-        postSlot.result?.status === 500 &&
+        postSlot.result?.status === 503 &&
         spentBody?.code === 'analyze_request_failed' &&
         spentBody?.slotSpent === true &&
         spentBody?.error !== 'Internal server error',

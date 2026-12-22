@@ -10,6 +10,7 @@ import {
   type OnboardingSession,
   type OnboardingAnswer,
 } from '@/lib/supabase/server';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 import { getStepsForVersion } from '@/lib/onboarding/flow-version';
 import { checkSessionGuard as realCheckSessionGuard, decideAccess, type GuardResult, type SessionRow } from '@/lib/onboarding/session-guard';
 import { isAmBypassRequest } from '@/lib/onboarding/am-bypass';
@@ -154,7 +155,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Get all answers to verify completion
-    const answers = await getSessionAnswers(session.id);
+    const answers = await getSessionAnswers(session.id, { failOnError: true });
 
     // Self-heal: the semantic meaning of POST /submit is "user is submitting now," so the
     // submit step row is by definition complete. This eliminates a client-side race condition
@@ -163,10 +164,7 @@ export async function POST(request: NextRequest) {
     const submitPayload = (existingSubmitAnswer?.answers as Record<string, unknown> | undefined) ?? {};
     const healed = await upsertAnswer(session.id, 'submit', submitPayload, true, 'onboarding_submit');
     if (!healed) {
-      return NextResponse.json(
-        { error: 'Failed to mark submit step complete', details: 'upsertAnswer returned null' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     const answeredSteps = new Set(
@@ -197,10 +195,7 @@ export async function POST(request: NextRequest) {
     const success = await updateSessionStep(session.id, steps.length, 'submitted');
 
     if (!success) {
-      return NextResponse.json(
-        { error: 'Failed to submit session' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // Onboarding→dashboard bridge: reconcile this client into the
@@ -286,6 +281,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error submitting session:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -16,6 +16,7 @@ import { sourcesForResubmit } from '@/lib/onboarding/answer-sources';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
 import type { VerticalId } from '@/lib/onboarding/steps';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 const ROUTE = 'POST /api/public/onboarding/resubmit';
 
@@ -78,7 +79,7 @@ export async function POST(request: NextRequest) {
     const vertical: VerticalId =
       rawVertical === 'home_services' ? 'home_services' : rawVertical === 'other' ? 'other' : 'law_firm';
 
-    const [rows, drafts] = await Promise.all([getSessionAnswers(session.id), getSessionDrafts(session.id)]);
+    const [rows, drafts] = await Promise.all([getSessionAnswers(session.id, { failOnError: true }), getSessionDrafts(session.id)]);
 
     for (const draft of drafts) {
       const validation = validateStepDataForVersion('v2', draft.step_key, draft.answers, vertical);
@@ -137,7 +138,7 @@ export async function POST(request: NextRequest) {
         ),
       );
       if (!saved) {
-        return NextResponse.json({ error: 'Failed to save your changes' }, { status: 500 });
+        return databaseUnavailable();
       }
     }
     const draftsCleared = await deleteDrafts(
@@ -188,6 +189,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error resubmitting session:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

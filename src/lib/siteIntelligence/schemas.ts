@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PAGESPEED_FAILURE_REASONS } from './pagespeed-message';
 
 // =============================================
 // Evidence schema — every claim needs a source
@@ -124,6 +125,7 @@ export const metricsSchema = z.object({
   fid_ms: z.number().optional(),
   cls: z.number().optional(),
   pagespeed_unavailable: z.boolean().optional(),
+  pagespeed_unavailable_reason: z.enum(PAGESPEED_FAILURE_REASONS).optional(),
 });
 
 export type Metrics = z.infer<typeof metricsSchema>;

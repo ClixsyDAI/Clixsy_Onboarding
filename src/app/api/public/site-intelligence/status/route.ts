@@ -33,6 +33,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSiteIntelligence } from '@/lib/siteIntelligence/analyze';
 import { getSessionByToken } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 export async function POST(request: NextRequest) {
   try {
@@ -81,7 +82,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ status: 'none' });
     }
 
-    const record = await getSiteIntelligence(targetRecordId);
+    const record = await getSiteIntelligence(targetRecordId, { failOnError: true });
     if (!record) {
       // Orphan link or invalid recordId — defensively return 'none' so
       // the wizard recovers by offering to re-analyze.
@@ -116,6 +117,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('[public site-intel status] error:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

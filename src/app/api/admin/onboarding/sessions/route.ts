@@ -3,6 +3,7 @@ import { createServiceRoleClient } from '@/lib/supabase/server';
 import { computeAccessChecklist, AnswersByStep } from '@/lib/onboarding/accessChecklist';
 import { computeAccessChecklistV2 } from '@/lib/onboarding/accessChecklist-v2';
 import { getStepsForVersion } from '@/lib/onboarding/flow-version';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 interface ClientData {
   client_name: string;
@@ -54,10 +55,7 @@ export async function GET() {
 
     if (sessionsError) {
       console.error('Error fetching sessions:', sessionsError);
-      return NextResponse.json(
-        { error: 'Failed to fetch sessions' },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // Fetch all answers for all sessions (for both progress count and access checklist)
@@ -67,6 +65,7 @@ export async function GET() {
 
     if (answersError) {
       console.error('Error fetching answers:', answersError);
+      return databaseUnavailable();
     }
 
     // Build maps for:
@@ -157,6 +156,7 @@ export async function GET() {
     return NextResponse.json({ sessions: enrichedSessions });
   } catch (error) {
     console.error('Error:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
