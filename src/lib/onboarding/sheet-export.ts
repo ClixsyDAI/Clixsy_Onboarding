@@ -47,6 +47,7 @@ import {
 } from '@/lib/supabase/server';
 import { onboardingStepsV2 } from './steps-v2';
 import { isTestWorkbookId } from './test-clients';
+import { failedOutcome, thrownOutcome, type SideEffectOutcome } from './side-effect-outcome';
 
 const SHEETS_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -333,20 +334,21 @@ const GOOGLE_CALL_SUCCEEDED =
 
 export async function exportSubmissionToSheet(
   session: OnboardingSession,
-): Promise<void> {
+): Promise<SideEffectOutcome> {
+  let outcome: SideEffectOutcome = { status: 'ok' };
   try {
     if (!process.env.GOOGLE_SHEETS_CLIENT_EMAIL) {
       console.warn(
         '[sheet-export] GOOGLE_SHEETS_CLIENT_EMAIL unset — skipping (dev/preview)',
       );
-      return;
+      return { status: 'skipped', reason: 'sheet_credentials_not_configured' };
     }
     const sheetId = process.env.EXPORT_SHEET_ID;
     if (!sheetId || !process.env.GOOGLE_SHEETS_PRIVATE_KEY) {
       console.warn(
         '[sheet-export] EXPORT_SHEET_ID or GOOGLE_SHEETS_PRIVATE_KEY unset — skipping',
       );
-      return;
+      return { status: 'skipped', reason: 'sheet_credentials_not_configured' };
     }
 
     // ── Gather the submission data ──────────────────────────────
@@ -403,7 +405,7 @@ export async function exportSubmissionToSheet(
             'the submission itself is committed; the export did not run because the client could not be read, so re-run the export for this session',
         },
       );
-      return;
+      return failedOutcome('database', clientErr.message);
     }
     const workbookId =
       client?.workbook_id !== null && client?.workbook_id !== undefined
@@ -421,7 +423,7 @@ export async function exportSubmissionToSheet(
           succeeded: 'the test session is intact; the roster sheet and pm_tracker_pushes were deliberately not touched',
         },
       );
-      return;
+      return { status: 'skipped', reason: 'test_session' };
     }
 
     // Bounded and reported for the same reason as its siblings: this helper is
@@ -429,6 +431,7 @@ export async function exportSubmissionToSheet(
     // rather than baked into it.
     const answerRows = await getSessionAnswers(session.id, {
       timeoutMs: SUPABASE_READ_TIMEOUT_MS_AFTER,
+      failOnError: true,
       readFailure: {
         tag: SUPABASE_READ_FAILURE_TAG,
         route: SHEET_EXPORT_ROUTE,
@@ -565,6 +568,7 @@ export async function exportSubmissionToSheet(
               'the pm_tracker_pushes seed was refused with no error body',
             ),
           );
+          outcome = failedOutcome('database', `pm_tracker_pushes seed failed: ${seedError.message}`);
         } else {
           console.log(
             `[sheet-export] pending seeded workbook_id=${workbookId} vertical=${vertical} session=${session.id}`,
@@ -576,6 +580,7 @@ export async function exportSubmissionToSheet(
             seedErr instanceof Error ? seedErr.message : String(seedErr)
           }`,
         );
+        outcome = thrownOutcome(seedErr);
       }
     }
 
@@ -648,6 +653,7 @@ export async function exportSubmissionToSheet(
         `[sheet-export] ok action=created session=${session.id}`,
       );
     }
+    return outcome;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[sheet-export] failed session=${session.id}: ${message}`);
@@ -662,5 +668,6 @@ export async function exportSubmissionToSheet(
           'the submission itself is committed and the roster sheet failure on the line above is logged; only the audit row recording it was lost',
       },
     );
+    return outcome.status === 'failed' ? outcome : thrownOutcome(err);
   }
 }

@@ -107,7 +107,29 @@ export async function POST(request: NextRequest) {
       before[r.step_key] = r.answers;
     });
     const after: AnswerSet = { ...before };
-    const lastSubmission = await getLastSubmissionSnapshot(session.id);
+    let lastSubmission: AnswerSet | null;
+    let lastVersion: number;
+    const lastSubmissionRow = await getLastSubmissionSnapshot(session.id);
+    if (lastSubmissionRow && lastSubmissionRow.snapshot) {
+      lastSubmission = lastSubmissionRow.snapshot;
+      lastVersion = lastSubmissionRow.latestVersion;
+    } else {
+      // No submission version to compare against (its write was lost, or the
+      // session predates version history). Conflict detection must not be
+      // skipped silently, so the stored answers, which no draft has touched yet,
+      // become the base: record them as a version first. Failing that is a 503
+      // before anything is written, and the retry does the same.
+      const baseVersion = await recordOnboardingVersion({
+        session,
+        kind: 'submission',
+        isAmBypass,
+        route: ROUTE,
+        note: 'Base rebuilt from the stored answers before a resubmission; no earlier submission version was found.',
+      });
+      if (baseVersion === null) return databaseUnavailable();
+      lastSubmission = before;
+      lastVersion = baseVersion;
+    }
     const merges = new Map<string, Record<string, unknown>>();
     const conflicts: (FieldConflict & { path: string })[] = [];
     drafts.forEach((d) => {
@@ -141,11 +163,26 @@ export async function POST(request: NextRequest) {
         return databaseUnavailable();
       }
     }
-    // Order: copy every draft into the answers, then clear the drafts, then
-    // record the version. Each copy is an idempotent upsert of the same merge,
-    // so a failure at any step answers 503 and the client's retry re-reads the
-    // still-present drafts and converges. The version and audit rows are only
-    // written once the drafts are gone, so no version exists for a half-done run.
+    // Order: copy every draft into the answers, write the review alerts, clear
+    // the drafts, then record the version. Each copy is an idempotent upsert of
+    // the same merge, so a failure at any step answers 503 and the client's
+    // retry re-reads the still-present drafts and converges. The alerts come
+    // before the drafts are cleared because a retry after that point has no
+    // changes left to compare, so they could not be written again. The version
+    // is written last, once the drafts are gone, so none exists for a half-done
+    // run; if it cannot be written the answer is a 503 and the retry writes it.
+    const changes = diffAnswers(before, after);
+    const identityChanges = changes.filter(
+      (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
+    );
+    if (identityChanges.length > 0) {
+      await logIdentityChange(session, lastVersion + 1, identityChanges);
+    }
+
+    if (conflicts.length > 0) {
+      await logFieldConflicts(session, lastVersion + 1, conflicts);
+    }
+
     const draftsCleared = await deleteDrafts(
       session.id,
       drafts.map((d) => d.step_key),
@@ -160,8 +197,10 @@ export async function POST(request: NextRequest) {
       isAmBypass,
       route: ROUTE,
     });
+    if (version === null) {
+      return databaseUnavailable();
+    }
 
-    const changes = diffAnswers(before, after);
     await recordAuditEvent(
       session.id,
       'session_resubmitted',
@@ -177,17 +216,6 @@ export async function POST(request: NextRequest) {
       },
     );
 
-    const identityChanges = changes.filter(
-      (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
-    );
-    if (identityChanges.length > 0) {
-      await logIdentityChange(session, version, identityChanges);
-    }
-
-    if (conflicts.length > 0) {
-      await logFieldConflicts(session, version, conflicts);
-    }
-
     return NextResponse.json({
       success: true,
       version,
@@ -201,10 +229,12 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// The answers as of the client's last submission, or null when there is none.
+// The answers as of the client's last submission, with the latest version number
+// of any kind, or null when there is no submission version.
 // A read failure throws: conflict detection must not be skipped silently.
-async function getLastSubmissionSnapshot(sessionId: string): Promise<AnswerSet | null> {
-  const { data, error } = await createServiceRoleClient()
+async function getLastSubmissionSnapshot(sessionId: string): Promise<{ snapshot: AnswerSet | null; latestVersion: number } | null> {
+  const supabase = createServiceRoleClient();
+  const { data, error } = await supabase
     .from('onboarding_versions')
     .select('version, snapshot')
     .eq('session_id', sessionId)
@@ -214,99 +244,95 @@ async function getLastSubmissionSnapshot(sessionId: string): Promise<AnswerSet |
   if (error) throw new DatabaseError(`submission snapshot read failed: ${error.code || 'no code'} ${error.message}`);
   if (!data || data.length === 0) return null;
   const latest = [...data].sort((a, b) => Number(b.version) - Number(a.version))[0];
-  return (latest.snapshot as AnswerSet | null) ?? null;
+  const { data: newest, error: newestError } = await supabase
+    .from('onboarding_versions')
+    .select('version')
+    .eq('session_id', sessionId)
+    .order('version', { ascending: false })
+    .limit(1);
+  if (newestError) throw new DatabaseError(`latest version read failed: ${newestError.code || 'no code'} ${newestError.message}`);
+  return {
+    snapshot: (latest.snapshot as AnswerSet | null) ?? null,
+    latestVersion: Math.max(Number(latest.version), ...(newest ?? []).map((r) => Number(r.version))),
+  };
 }
 
 // One admin_activity_log row so an account manager can review the change.
-// Written like the Workbook's own machine paths (no actor). Never fails the
-// resubmission: the answers are already saved.
+// Written like the Workbook's own machine paths (no actor). The answers are
+// already saved, so a failure never fails the resubmission, but it is retried
+// once and then logged at error level rather than dropped.
+async function writeReviewRow(
+  session: { id: string; client_id: string },
+  action: string,
+  buildDetail: (workbookId: string | null) => Record<string, unknown>,
+): Promise<void> {
+  let lastMessage = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const supabase = createServiceRoleClient();
+      const { data: client, error: clientError } = await supabase
+        .from('clients')
+        .select('workbook_id, client_name')
+        .eq('id', session.client_id)
+        .maybeSingle();
+      if (clientError) throw new Error(clientError.message);
+      const workbookId = (client?.workbook_id as string | null | undefined) ?? null;
+      const { error } = await supabase.from('admin_activity_log').insert({
+        actor_email: null,
+        actor_role: null,
+        action,
+        target_type: 'client',
+        target_workbook_id: workbookId,
+        target_name: (client?.client_name as string | null | undefined) ?? null,
+        result: 'ok',
+        correlation_id: null,
+        ip_address: null,
+        detail: buildDetail(workbookId),
+      });
+      if (error) throw new Error(error.message);
+      return;
+    } catch (err) {
+      lastMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+  console.error(
+    `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log action=${action} session_id=${session.id} message=${lastMessage}`,
+  );
+}
+
 async function logIdentityChange(
   session: { id: string; client_id: string },
   version: number | null,
   identityChanges: { path: string; before: unknown; after: unknown }[],
 ): Promise<void> {
-  try {
-    const supabase = createServiceRoleClient();
-    const { data: client } = await supabase
-      .from('clients')
-      .select('workbook_id, client_name')
-      .eq('id', session.client_id)
-      .maybeSingle();
-    const workbookId = (client?.workbook_id as string | null | undefined) ?? null;
-    const { error } = await supabase.from('admin_activity_log').insert({
-      actor_email: null,
-      actor_role: null,
-      action: 'onboarding.resubmit_identity_change',
-      target_type: 'client',
-      target_workbook_id: workbookId,
-      target_name: (client?.client_name as string | null | undefined) ?? null,
-      result: 'ok',
-      correlation_id: null,
-      ip_address: null,
-      detail: {
-        actor: 'onboarding_resubmit',
-        session_id: session.id,
-        version,
-        test: isTestWorkbookId(workbookId),
-        note: 'The client changed this after submitting. The roster has not been changed; review it.',
-        changes: identityChanges.map((c) => ({
-          field: IDENTITY_FIELDS.find((f) => f.path === c.path)?.field ?? c.path,
-          path: c.path,
-          before: c.before,
-          after: c.after,
-        })),
-      },
-    });
-    if (error) throw new Error(error.message);
-  } catch (err) {
-    console.error(
-      `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log session_id=${session.id} message=${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
+  await writeReviewRow(session, 'onboarding.resubmit_identity_change', (workbookId) => ({
+    actor: 'onboarding_resubmit',
+    session_id: session.id,
+    version,
+    test: isTestWorkbookId(workbookId),
+    note: 'The client changed this after submitting. The roster has not been changed; review it.',
+    changes: identityChanges.map((c) => ({
+      field: IDENTITY_FIELDS.find((f) => f.path === c.path)?.field ?? c.path,
+      path: c.path,
+      before: c.before,
+      after: c.after,
+    })),
+  }));
 }
 
 // One admin_activity_log row per resubmission that overwrote a staff edit,
-// listing each field both sides changed. Never fails the resubmission.
+// listing each field both sides changed.
 async function logFieldConflicts(
   session: { id: string; client_id: string },
   version: number | null,
   conflicts: { path: string; base: unknown; staff: unknown; client: unknown }[],
 ): Promise<void> {
-  try {
-    const supabase = createServiceRoleClient();
-    const { data: client } = await supabase
-      .from('clients')
-      .select('workbook_id, client_name')
-      .eq('id', session.client_id)
-      .maybeSingle();
-    const workbookId = (client?.workbook_id as string | null | undefined) ?? null;
-    const { error } = await supabase.from('admin_activity_log').insert({
-      actor_email: null,
-      actor_role: null,
-      action: 'onboarding.resubmit_field_conflict',
-      target_type: 'client',
-      target_workbook_id: workbookId,
-      target_name: (client?.client_name as string | null | undefined) ?? null,
-      result: 'ok',
-      correlation_id: null,
-      ip_address: null,
-      detail: {
-        actor: 'onboarding_resubmit',
-        session_id: session.id,
-        version,
-        test: isTestWorkbookId(workbookId),
-        note: 'Staff and the client both changed these fields. The client resubmitted, so the client value was kept; review it.',
-        fields: conflicts.map((c) => ({ path: c.path, base: c.base, staff: c.staff, client: c.client })),
-      },
-    });
-    if (error) throw new Error(error.message);
-  } catch (err) {
-    console.error(
-      `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log session_id=${session.id} message=${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
+  await writeReviewRow(session, 'onboarding.resubmit_field_conflict', (workbookId) => ({
+    actor: 'onboarding_resubmit',
+    session_id: session.id,
+    version,
+    test: isTestWorkbookId(workbookId),
+    note: 'Staff and the client both changed these fields. The client resubmitted, so the client value was kept; review it.',
+    fields: conflicts.map((c) => ({ path: c.path, base: c.base, staff: c.staff, client: c.client })),
+  }));
 }

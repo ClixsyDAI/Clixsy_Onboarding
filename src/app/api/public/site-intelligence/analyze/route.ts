@@ -36,7 +36,8 @@ import { isSiteIntelligenceEnabled } from '@/lib/siteIntelligence/config';
 import {
   createSiteIntelligenceRecord,
   runSiteAnalysis,
-  linkSiteIntelligenceToSession,
+  linkSiteIntelligenceToSessionWithRetry,
+  markScanRecordFailed,
   getSiteIntelligence,
   findReusableScan,
   attachPendingScanToSession,
@@ -58,7 +59,7 @@ import {
   UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
-import { isDatabaseFailure, RETRY_AFTER_SECONDS } from '@/lib/supabase/db-failure';
+import { databaseUnavailable, databaseUnavailableWithBody, isDatabaseFailure } from '@/lib/supabase/db-failure';
 import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
 
 // Same Vercel platform max as the admin route — see the comment in
@@ -210,13 +211,9 @@ function reportUpstreamStageFailure(
  * keeps its own sentence and its own code, below.
  */
 function preconditionUnavailable(): NextResponse {
-  return NextResponse.json(
-    {
-      error:
-        'We could not start your website analysis just now. Please try again in a few minutes.',
-      code: PRECONDITION_UNAVAILABLE_CODE,
-    },
-    { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } },
+  return databaseUnavailable(
+    PRECONDITION_UNAVAILABLE_CODE,
+    'We could not start your website analysis just now. Please try again in a few minutes.',
   );
 }
 
@@ -476,13 +473,9 @@ export async function POST(request: NextRequest) {
       );
       // The 503, and ONLY the 503, is scoped to the non-bypass branch.
       if (!isAmBypass) {
-        return NextResponse.json(
-          {
-            error:
-              'We could not check your analysis limit just now. Please try again in a few minutes.',
-            code: UNAVAILABLE_CODE,
-          },
-          { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
+        return databaseUnavailable(
+          UNAVAILABLE_CODE,
+          'We could not check your analysis limit just now. Please try again in a few minutes.',
         );
       }
     }
@@ -557,13 +550,9 @@ export async function POST(request: NextRequest) {
           // the caller's side both mean "your analysis limit cannot be
           // maintained right now, retry", and one code to branch on beats two
           // that need the same handling.
-          return NextResponse.json(
-            {
-              error:
-                'We could not start the analysis just now. Please try again in a few minutes.',
-              code: UNAVAILABLE_CODE,
-            },
-            { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
+          return databaseUnavailable(
+            UNAVAILABLE_CODE,
+            'We could not start the analysis just now. Please try again in a few minutes.',
           );
         }
         throw err;
@@ -609,12 +598,12 @@ export async function POST(request: NextRequest) {
     // linkSiteIntelligenceToSession. Skips when a still-good completed
     // record is already linked (bug-#2 invariant — see the helper).
     //
-    // LOG AND CONTINUE, not fail. The record EXISTS at this point and the
-    // scan below is worth running; this call only makes it discoverable for
-    // dedup. Failing the caller here would waste a slot that has already been
-    // spent AND throw away a scan that can still succeed, so the disposition
-    // is the same one the helper's own internal error handling already chose,
-    // now with a line an operator can grep instead of a console.warn.
+    // FAIL CLOSED. Without the link a reload or a second click cannot find this
+    // scan and would start another paid one, so a failed attach marks the new
+    // record failed, runs no scan and answers 503 for the client to retry. An AM
+    // bypass request is never refused over this (the ruling pinned in
+    // audit-fault-injection.test.ts): its click was deliberate, so it logs and
+    // the scan runs unlinked.
     try {
       await withDeadline('attach_pending_scan', UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED, () =>
         attachPendingScanToSession(session!.id, recordId, priorLinkedId),
@@ -629,11 +618,16 @@ export async function POST(request: NextRequest) {
           sessionId: session.id,
           clientId: session.client_id,
           succeeded:
-            'the rate-limit slot was spent and the analysis record EXISTS and is being scanned; ' +
-            'only the dedup FK was not set, so a reload or a second Analyze click may start a duplicate scan',
+            (isAmBypass
+              ? 'an AM bypass request: the analysis record EXISTS and is being scanned unlinked; a reload or a second click may start a duplicate scan'
+              : 'the rate-limit slot was spent and the analysis record was marked failed; no scan was started, so the client can retry without a duplicate scan'),
         },
         normaliseThrownFault(err),
       );
+      if (!isAmBypass) {
+        await markScanRecordFailed(recordId);
+        return databaseUnavailable('attach_pending_scan_failed');
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -699,7 +693,7 @@ export async function POST(request: NextRequest) {
         record = await withDeadline(
           'analysis_status_read',
           UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
-          (signal) => getSiteIntelligence(recordId, { signal }),
+          (signal) => getSiteIntelligence(recordId, { signal, failOnError: true }),
         );
       } catch (err) {
         report(
@@ -716,7 +710,7 @@ export async function POST(request: NextRequest) {
           await withDeadline(
             'link_to_session',
             UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
-            (signal) => linkSiteIntelligenceToSession(analysisSessionId, recordId, { signal }),
+            (signal) => linkSiteIntelligenceToSessionWithRetry(analysisSessionId, recordId, { signal }),
           );
         } catch (err) {
           report(
@@ -774,17 +768,14 @@ export async function POST(request: NextRequest) {
       },
       normaliseThrownFault(error),
     );
-    return NextResponse.json(
-      {
-        error: 'We could not complete your request just now. Please try again in a few minutes.',
-        code: HANDLER_FAILED_CODE,
-        // The one fact a CLIENT can act on, and the reason it is in the body
-        // rather than only in the log: whether a retry is free.
-        slotSpent: rateLimitSlotSpent,
-      },
-      isDatabaseFailure(error)
-        ? { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
-        : { status: 500 }
-    );
+    const failureBody = {
+      error: 'We could not complete your request just now. Please try again in a few minutes.',
+      code: HANDLER_FAILED_CODE,
+      // The one fact a CLIENT can act on, and the reason it is in the body
+      // rather than only in the log: whether a retry is free.
+      slotSpent: rateLimitSlotSpent,
+    };
+    if (isDatabaseFailure(error)) return databaseUnavailableWithBody(failureBody);
+    return NextResponse.json(failureBody, { status: 500 });
   }
 }

@@ -1,4 +1,4 @@
-import { DatabaseError, isNoRowError } from '@/lib/supabase/db-failure';
+import { DatabaseError, isDatabaseFailure, isNoRowError } from '@/lib/supabase/db-failure';
 import { pageSpeedFailureReason } from './providers/pagespeed';
 import type { PageSpeedFailureReason } from './pagespeed-message';
 import {
@@ -129,10 +129,7 @@ export async function attachPendingScanToSession(
     .update({ site_intelligence_id: recordId })
     .eq('id', sessionId);
   if (error) {
-    // Non-fatal: dedup/resume degrades to the prior behaviour (the
-    // wizard polls by the recordId returned to the caller, and a reload
-    // mid-scan falls back to the manual button). Don't fail the analyze.
-    console.warn('[attachPendingScanToSession] failed to attach FK:', error.message);
+    throw new DatabaseError(`Failed to attach the pending scan to the session: ${error.message}`);
   }
 }
 
@@ -272,6 +269,45 @@ export async function createSiteIntelligenceRecord(websiteUrl: string): Promise<
 }
 
 // =============================================
+// Scan record writes (background path)
+// =============================================
+
+const SCAN_SAVE_FAILED_MESSAGE = 'The scan finished but its results could not be saved. Please run the scan again.';
+const SCAN_START_FAILED_MESSAGE = 'The scan could not be started. Please try again.';
+
+/**
+ * Write to a scan record from a background path. Reads the result, retries
+ * once, and logs at error level with the record id when both attempts fail, so
+ * a refused write is never silent. Resolves true when a write landed.
+ */
+async function writeScanRecord(recordId: string, patch: Record<string, unknown>, what: string): Promise<boolean> {
+  let lastError = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const { error } = await createServiceRoleClient()
+        .from('onboarding_site_intelligence')
+        .update(patch)
+        .eq('id', recordId);
+      if (!error) return true;
+      lastError = `${error.code || 'no code'} ${error.message}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  console.error(`[runSiteAnalysis] ${what} write failed twice for scan record ${recordId}: ${lastError}`);
+  return false;
+}
+
+/** Mark a scan record that will never run as failed, so nothing waits on it. */
+export async function markScanRecordFailed(recordId: string): Promise<void> {
+  await writeScanRecord(
+    recordId,
+    { status: 'failed', completed_at: new Date().toISOString(), error: SCAN_START_FAILED_MESSAGE },
+    'failed (scan not started)',
+  );
+}
+
+// =============================================
 // Run the analysis pipeline
 // =============================================
 
@@ -287,26 +323,9 @@ export async function runSiteAnalysis(
 ): Promise<void> {
   const supabase = createServiceRoleClient();
 
-  // Mark as running
-  //
-  // SURVIVING SILENT WRITE (1 of 3 in this file). `.error` is never read and
-  // the result is discarded, so an RLS refusal, a schema fault or a dead
-  // transport leaves this record stuck at 'queued' with nothing logged — the
-  // wizard then polls a status that will never change. postgrest-js RESOLVES
-  // all of those rather than throwing, which is why no try/catch above catches
-  // it (src/lib/supabase/server.ts documents the resolved-value contract).
-  // Out of scope for this PR: these are site-intelligence state writes, not
-  // audit writes, so they are not among the seven sites the audit-surfacing
-  // change covers, and their behaviour is deliberately UNCHANGED here.
-  // The primitives to reach for when fixing this: `normaliseAuditFault` +
-  // `AuditWriteError` + `logAuditWriteFailure`, or `recordAuditRow` /
-  // `insertAuditRowOrThrow` (both table-agnostic) in
-  // src/lib/supabase/server.ts, plus `.abortSignal(AbortSignal.timeout(ms))`,
-  // which nothing in this file has either.
-  await supabase
-    .from('onboarding_site_intelligence')
-    .update({ status: 'running', started_at: new Date().toISOString() })
-    .eq('id', recordId);
+  // Mark as running. Retried once and logged by writeScanRecord; a failure here
+  // is not fatal because the final write below sets the real status.
+  await writeScanRecord(recordId, { status: 'running', started_at: new Date().toISOString() }, 'running');
 
   // Get the record.
   //
@@ -340,7 +359,7 @@ export async function runSiteAnalysis(
         sessionId: opts?.sessionId ?? '',
         clientId: null,
         succeeded:
-          'nothing: the analysis never started, and the record is left at whatever status it already had',
+          'the analysis never started and the record is marked failed so nothing waits on it',
       },
       normaliseAuditFault(
         recordStatus,
@@ -351,6 +370,7 @@ export async function runSiteAnalysis(
   }
 
   if (!record) {
+    if (recordErr) await markScanRecordFailed(recordId);
     throw new Error('Site intelligence record not found');
   }
 
@@ -509,20 +529,11 @@ export async function runSiteAnalysis(
     const prefillMap = buildPrefillMap(merged.insights, merged.techStack, merged.branding);
     const questionOverrides = buildQuestionOverrides(merged.insights, merged.techStack.cms, merged.techStack);
 
-    // Save results
-    //
-    // SURVIVING SILENT WRITE (2 of 3, and the worst of them). This is the
-    // write that PERSISTS A COMPLETED ANALYSIS: the branding, insights, tech
-    // stack, prefill map and question overrides the whole Anthropic spend just
-    // produced. `.error` is never read, so if it is refused the record stays
-    // 'running' forever, the paid-for result is dropped on the floor, and
-    // nothing anywhere says so. Same silent class as the audit writes; same
-    // reason (postgrest-js resolves faults instead of throwing).
-    // NOT CHANGED IN THIS PR (not an audit write, outside the seven sites).
-    // Primitives available for the fix: see the note in runSiteAnalysis above.
-    await supabase
-      .from('onboarding_site_intelligence')
-      .update({
+    // Save results. If the completed write cannot land (after one retry), mark
+    // the record failed with a stored reason so it never sits at 'running'.
+    const saved = await writeScanRecord(
+      recordId,
+      {
         status: 'completed',
         completed_at: new Date().toISOString(),
         providers_used: providersUsed,
@@ -534,8 +545,16 @@ export async function runSiteAnalysis(
         question_overrides: questionOverrides,
         evidence: merged.evidence,
         error: errors.length > 0 ? `Partial failure: ${errors.join('; ')}` : null,
-      })
-      .eq('id', recordId);
+      },
+      'completed',
+    );
+    if (!saved) {
+      await writeScanRecord(
+        recordId,
+        { status: 'failed', completed_at: new Date().toISOString(), error: SCAN_SAVE_FAILED_MESSAGE },
+        'failed (results could not be saved)',
+      );
+    }
 
   } catch (err) {
     // The record's `error` is read back by the client's status poll, so it
@@ -548,21 +567,16 @@ export async function runSiteAnalysis(
       err instanceof ScanError ? '' : err,
     );
 
-    // SURVIVING SILENT WRITE (3 of 3). The failure-marking write is itself
-    // silent, so a refused update leaves the record stuck at 'running' and the
-    // wizard polling a scan that has already failed. The console.error above
-    // is the only trace, and it does not say the STATUS never landed.
-    // NOT CHANGED IN THIS PR (not an audit write, outside the seven sites).
-    // Primitives available for the fix: see the note in runSiteAnalysis above.
-    await supabase
-      .from('onboarding_site_intelligence')
-      .update({
+    await writeScanRecord(
+      recordId,
+      {
         status: 'failed',
         completed_at: new Date().toISOString(),
         error: errorMessage,
         evidence: failure.evidence,
-      })
-      .eq('id', recordId);
+      },
+      'failed',
+    );
   }
 }
 
@@ -603,6 +617,23 @@ export class SiteIntelligenceNotLinkableError extends Error {
     super('Site intelligence record not found or not completed');
     this.name = 'SiteIntelligenceNotLinkableError';
     this.reason = reason;
+  }
+}
+
+/**
+ * linkSiteIntelligenceToSession for the background path: one retry on a
+ * database failure, then the caller logs the error with the session id.
+ */
+export async function linkSiteIntelligenceToSessionWithRetry(
+  sessionId: string,
+  siId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<void> {
+  try {
+    await linkSiteIntelligenceToSession(sessionId, siId, opts);
+  } catch (err) {
+    if (!isDatabaseFailure(err)) throw err;
+    await linkSiteIntelligenceToSession(sessionId, siId, opts);
   }
 }
 

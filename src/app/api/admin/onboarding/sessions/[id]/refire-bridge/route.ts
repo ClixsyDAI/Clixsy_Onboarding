@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient, type OnboardingSession } from '@/lib/supabase/server';
-import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
+import { databaseUnavailable, databaseUnavailableWithBody, isDatabaseFailure } from '@/lib/supabase/db-failure';
+import { thrownOutcome, type SideEffectOutcome } from '@/lib/onboarding/side-effect-outcome';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
 import { fireDashboardClientBridge } from '@/lib/onboarding/dashboard-bridge';
 import { exportSubmissionToSheet } from '@/lib/onboarding/sheet-export';
@@ -39,8 +40,10 @@ import { isTestWorkbookId } from '@/lib/onboarding/test-clients';
  * opposite of the problem being fixed.
  *
  * Returns per-side-effect outcomes rather than a bare ok, so an operator can see
- * which half recovered. Both functions handle their own errors and never throw, so
- * a thrown error here means something unexpected and is reported as a 500.
+ * which half recovered. Both functions report what actually happened: the
+ * response is 200 with ok:true only when both halves landed, 503 when a half
+ * failed on a database error, 502 when a half failed upstream, and 409 when a half
+ * was skipped. A thrown error here means something unexpected and is a 500.
  */
 export async function POST(
   request: NextRequest,
@@ -117,29 +120,51 @@ export async function POST(
       exportSubmissionToSheet(full),
     ]);
 
-    const describe = (r: PromiseSettledResult<unknown>) =>
-      r.status === 'fulfilled'
+    const outcomeOf = (r: PromiseSettledResult<SideEffectOutcome>): SideEffectOutcome =>
+      r.status === 'fulfilled' ? r.value : thrownOutcome(r.reason);
+    const halves = { dashboardBridge: outcomeOf(bridge), sheetExport: outcomeOf(sheet) };
+    const describe = (o: SideEffectOutcome) =>
+      o.status === 'ok'
         ? { ok: true }
-        : {
-            ok: false,
-            error: r.reason instanceof Error ? r.reason.message : String(r.reason),
-          };
+        : o.status === 'skipped'
+          ? { ok: false, skipped: true, reason: o.reason }
+          : { ok: false, cause: o.cause, error: o.error };
+    const refired = {
+      dashboardBridge: describe(halves.dashboardBridge),
+      sheetExport: describe(halves.sheetExport),
+    };
+    const note =
+      'Both side effects are idempotent on workbook_id, so re-running is safe. ' +
+      'An ok:false half can be re-fired on its own by calling this route again.';
 
-    return NextResponse.json({
-      ok: true,
-      id,
-      refired: {
-        dashboardBridge: describe(bridge),
-        sheetExport: describe(sheet),
-      },
-      note:
-        'Both side effects are idempotent on workbook_id, so re-running is safe. ' +
-        'An ok:false half can be re-fired on its own by calling this route again.',
-    });
+    const all = Object.values(halves);
+    if (all.some((o) => o.status === 'failed' && o.cause === 'database')) {
+      return databaseUnavailableWithBody({
+        error: 'Service temporarily unavailable',
+        code: 'refire_failed',
+        ok: false,
+        id,
+        refired,
+        note,
+      });
+    }
+    if (all.some((o) => o.status === 'failed')) {
+      return NextResponse.json(
+        { error: 'Refire failed', code: 'refire_failed', ok: false, id, refired, note },
+        { status: 502 },
+      );
+    }
+    if (all.some((o) => o.status === 'skipped')) {
+      return NextResponse.json(
+        { error: 'Refire skipped', code: 'refire_skipped', ok: false, id, refired, note },
+        { status: 409 },
+      );
+    }
+    return NextResponse.json({ ok: true, id, refired, note });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[refire-bridge] unexpected failure:', message);
     if (isDatabaseFailure(err)) return databaseUnavailable();
-    return NextResponse.json({ error: 'Refire failed', detail: message }, { status: 500 });
+    return NextResponse.json({ error: 'Refire failed' }, { status: 500 });
   }
 }

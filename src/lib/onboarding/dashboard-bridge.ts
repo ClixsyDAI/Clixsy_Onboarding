@@ -33,6 +33,7 @@ import {
   type OnboardingSession,
 } from "@/lib/supabase/server";
 import { isTestWorkbookId } from "@/lib/onboarding/test-clients";
+import { failedOutcome, thrownOutcome, type SideEffectOutcome } from "@/lib/onboarding/side-effect-outcome";
 
 const BRIDGE_ROUTE = "after(POST /api/public/onboarding/submit) → dashboard-bridge";
 
@@ -65,14 +66,14 @@ const DASHBOARD_BASE_URL =
 
 export async function fireDashboardClientBridge(
   session: OnboardingSession,
-): Promise<void> {
+): Promise<SideEffectOutcome> {
   try {
     const bearer = process.env.SHARED_INTEGRATION_BEARER_TOKEN;
     if (!bearer) {
       console.warn(
         "[dashboard-bridge] SHARED_INTEGRATION_BEARER_TOKEN unset — skipping (dev/preview)",
       );
-      return;
+      return { status: "skipped", reason: "bearer_token_not_configured" };
     }
 
     // workbook_id + website_url live in `clients` columns not declared on
@@ -128,7 +129,7 @@ export async function fireDashboardClientBridge(
             "the submission itself is committed; the dashboard sync failure on the line above is now unrecorded too, so re-fire the bridge for this session",
         },
       );
-      return;
+      return failedOutcome("database", error.message);
     }
 
     const workbookId =
@@ -147,7 +148,7 @@ export async function fireDashboardClientBridge(
           succeeded: "the test session is intact; the Workbook was deliberately not called",
         },
       );
-      return;
+      return { status: "skipped", reason: "test_session" };
     }
 
     if (!workbookId) {
@@ -166,7 +167,7 @@ export async function fireDashboardClientBridge(
             "the submission itself is committed; the deferral on the line above is now unrecorded too, so re-fire the bridge once workbook_id is backfilled",
         },
       );
-      return;
+      return { status: "skipped", reason: "no_workbook_id" };
     }
 
     const sessionVertical = (session as { vertical?: string }).vertical;
@@ -235,7 +236,7 @@ export async function fireDashboardClientBridge(
             "the submission itself is committed; the dashboard sync failure on the line above is now unrecorded too, so re-fire the bridge for this session",
         },
       );
-      return;
+      return failedOutcome("upstream", `dashboard answered ${res.status}`);
     }
 
     const json = (await res.json().catch(() => ({}))) as {
@@ -245,6 +246,7 @@ export async function fireDashboardClientBridge(
     console.log(
       `[dashboard-bridge] ok session=${session.id} workbookId=${workbookId} action=${json.action} basecampLinked=${json.basecamp?.linked}`,
     );
+    return { status: "ok" };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // D6, the second half. `message` here is whatever fetch(), res.json() or
@@ -276,5 +278,6 @@ export async function fireDashboardClientBridge(
           "the submission itself is committed; the dashboard sync failure on the line above is now unrecorded too, so re-fire the bridge for this session",
       },
     );
+    return thrownOutcome(err);
   }
 }
