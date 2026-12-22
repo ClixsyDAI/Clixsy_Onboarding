@@ -472,6 +472,13 @@ function resolveDynamicOptions(
   return selected.map((v) => ({ value: v, label: labelLookup.get(v) ?? v }));
 }
 
+// The card may say "We found <suggestion>" only while the value is still that suggestion.
+function claimsFoundValue(value: unknown, entry: PrefillEntry | undefined): boolean {
+  if (!entry || typeof entry.suggested_value !== 'string' || typeof value !== 'string' || value.trim() === '') return true;
+  const norm = (v: unknown) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return norm(value) === norm(entry.suggested_value);
+}
+
 export default function StepRenderer({ step, values, errors, onChange, onFieldBlur, questionOverrides, prefillMap, suggestedFields, vertical }: StepRendererProps) {
   // Track dismissed confirmations so we show original field if user says "No"
   const [dismissedOverrides, setDismissedOverrides] = useState<Set<string>>(new Set());
@@ -974,7 +981,7 @@ export default function StepRenderer({ step, values, errors, onChange, onFieldBl
                   )}
                   <ConfirmationField
                     field={field}
-                    override={override}
+                    override={claimsFoundValue(values[field.name], prefillMap?.[field.name]) ? override : { ...override, label_override: override.original_label }}
                     value={values[field.name]}
                     suggested={!!suggestedFields?.has(field.name)}
                     error={errors[field.name]}
