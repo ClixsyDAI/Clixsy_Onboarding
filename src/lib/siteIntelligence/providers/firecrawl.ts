@@ -731,9 +731,9 @@ cms_platform per the schema.`,
     ];
     const pageAddresses = [...siteAddresses, ...extractStreetAddresses(pageVisibleText)];
     let addressText = addressSearchText(addressParts);
-    let phoneCorpus = [visibleMarkdownText(homepageMarkdown), ...[...homepageMarkdown.matchAll(/tel:\s*([+()\d\s.%-]{10,20})/gi)].map((m) => m[1]), phoneEvidenceText(homepageHtml), pageTitle, metaText].join('\n');
-
     const firstPartyStyle = await fetchFirstPartyStyle(websiteUrl, Math.min(6_000, remainingMs()));
+    let phoneCorpus = [visibleMarkdownText(homepageMarkdown), ...[...homepageMarkdown.matchAll(/tel:\s*([+()\d\s.%-]{10,20})/gi)].map((m) => m[1]), phoneEvidenceText(homepageHtml), phoneEvidenceText(firstPartyStyle ?? ''), pageTitle, metaText].join('\n');
+
     const fontSource = firstPartyStyle ?? homepageHtml;
 
     try {
@@ -958,7 +958,7 @@ cms_platform per the schema.`,
     for (const c of colors) colorSources.push({ hex: c, source: 'llm', confidence: 0.8 });
     for (const f of fonts) fontSources.push({ family: f, source: 'llm', confidence: 0.8 });
 
-    if (homepageHtml) {
+    if (homepageHtml || firstPartyStyle) {
       // S3.1: deterministic precedence-aware phone extraction. Header-first,
       // then hero/above-fold, then tel: links, then footer. Beats the prior
       // first-match-wins behaviour that surfaced back-office / fax numbers
@@ -967,7 +967,8 @@ cms_platform per the schema.`,
       // the LLM phone if it disagrees — the precedence rules give us a
       // stronger signal than the LLM's prose-level guess.
       try {
-        const detPhones = extractPhoneFromHtml(homepageHtml);
+        let detPhones = extractPhoneFromHtml(homepageHtml);
+        if (detPhones.length === 0 && firstPartyStyle) detPhones = extractPhoneFromHtml(firstPartyStyle);
         if (detPhones.length > 0) {
           const top = detPhones[0];
           if (!phone || phone.replace(/\D/g, '').slice(-10) !== top.digits) {

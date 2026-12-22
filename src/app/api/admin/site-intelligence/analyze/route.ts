@@ -23,6 +23,7 @@ import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failur
 // and gives headroom for any realistic client site. If a future
 // site exceeds this too, the next step is moving the analyzer onto
 // a queue-based worker rather than further increasing the limit.
+export const runtime = 'nodejs';
 export const maxDuration = 300;
 
 export async function POST(request: NextRequest) {
