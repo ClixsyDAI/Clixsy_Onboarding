@@ -20,7 +20,7 @@ import { groundAddress, addressSearchText, structuredAddresses, extractStreetAdd
 import { passesSummaryHygiene } from './extraction-sanitisers';
 import { isNonPublicAddress, readCapped, setHostResolver } from './first-party-style';
 
-console.log('[[SUITE-CONTRACT]] sections=7');
+console.log('[[SUITE-CONTRACT]] sections=8');
 
 const origLog = console.log;
 function assert(cond: boolean, label: string) {
@@ -352,12 +352,26 @@ async function main() {
       const capped = await readCapped(new Response('abcdefghij'), 4);
       assert(capped === 'abcd', `readCapped keeps only the first bytes (got ${JSON.stringify(capped)})`);
     }
+
+    // =========================================================
+    out('--- 8. phone: the number the site serves beats the one a script puts in the rendered header (reimerhvac.com) ---');
+    {
+      const home = 'https://reimerhvac.com';
+      const served = fixture('reimerhvac.com.served-header');
+      const rendered = served.replaceAll('(716) 272-2371', '(518) 213-3773');
+      assert(!rendered.includes('716') && rendered.includes('(518) 213-3773'), 'the rendered copy carries the swapped header number');
+      const markdown = '# Reimer Heating, Cooling, Plumbing and Electrical\n\nSince 1921, Reimer has provided Buffalo and Erie County communities with knowledgeable, reliable, and fast home services.\n';
+      const r = await scan(home, rendered, { business_name: 'Reimer', phone: '(518) 213-3773' }, 'Reimer', { markdown, rawHtml: rendered, served: { [home]: served } });
+      assert(r.insights?.contact_public?.phone === '(716) 272-2371', `the header number the site serves wins over the swapped number in Firecrawl's rendered copy (got ${r.insights?.contact_public?.phone})`);
+      const same = await scan(home, rendered, { business_name: 'Reimer', phone: '(518) 213-3773' }, 'Reimer', { markdown, rawHtml: rendered });
+      assert(same.insights?.contact_public?.phone === '(518) 213-3773', `with nothing served to compare, the rendered header number is kept (got ${same.insights?.contact_public?.phone})`);
+    }
   } finally {
     console.log = origLog;
     setHostResolver();
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=7');
+  console.log('[[SUITE-END]] sections=8');
   process.exit(process.exitCode ?? 0);
 }
 
