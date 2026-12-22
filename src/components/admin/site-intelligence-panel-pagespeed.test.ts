@@ -6,7 +6,18 @@
 import { JSDOM } from 'jsdom';
 import { createElement, act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { PAGESPEED_FAILURE_REASONS, pageSpeedUnavailableMessage } from '../../lib/siteIntelligence/pagespeed-message';
+import { PAGESPEED_FAILURE_REASONS, type PageSpeedFailureReason } from '../../lib/siteIntelligence/pagespeed-message';
+
+// The words an account manager reads, written out here on purpose: a message
+// that is reworded, or a reason that falls back to a generic line, must fail.
+const EXPECTED: Record<PageSpeedFailureReason, string> = {
+  timeout: "Google's PageSpeed service took too long to answer. Re-run the analysis to try again.",
+  rate_limit: "Google's PageSpeed service is limiting requests right now (too many requests). Wait a few minutes, then re-run the analysis.",
+  api_error: "Google's PageSpeed service returned an error. Re-run the analysis to try again.",
+  not_configured: 'PageSpeed is not set up on this server (the Google PageSpeed key is missing). Re-running will not help until it is added.',
+  network: "We could not reach Google's PageSpeed service. Re-run the analysis to try again.",
+  unknown: "Google's PageSpeed service did not return scores. Re-run the analysis to try again.",
+};
 
 console.log('[[SUITE-CONTRACT]] sections=1');
 
@@ -53,18 +64,18 @@ async function main() {
   const seen = new Set<string>();
   for (const reason of PAGESPEED_FAILURE_REASONS) {
     const text = await render({ pagespeed_unavailable: true, pagespeed_unavailable_reason: reason });
-    const message = pageSpeedUnavailableMessage(reason);
+    const message = EXPECTED[reason];
     assert(text.includes('PageSpeed scores unavailable for this scan.'), `${reason}: the unavailable notice is shown`);
     assert(text.includes(message), `${reason}: the panel shows "${message}"`);
     for (const other of PAGESPEED_FAILURE_REASONS) {
-      if (other !== reason) assert(!text.includes(pageSpeedUnavailableMessage(other)), `${reason}: does not show the ${other} message`);
+      if (other !== reason) assert(!text.includes(EXPECTED[other]), `${reason}: does not show the ${other} message`);
     }
     seen.add(message);
   }
   assert(seen.size === PAGESPEED_FAILURE_REASONS.length, 'every reason renders a different message');
 
   const legacy = await render({ pagespeed_unavailable: true });
-  assert(legacy.includes(pageSpeedUnavailableMessage(undefined)) && !/in time/.test(legacy), 'a record with no stored cause gets the neutral message');
+  assert(legacy.includes(EXPECTED.unknown) && !/in time/.test(legacy), 'a record with no stored cause gets the neutral message');
   const scored = await render({ performance_score: 90 });
   assert(!scored.includes('PageSpeed scores unavailable'), 'scores present: no unavailable notice');
 }

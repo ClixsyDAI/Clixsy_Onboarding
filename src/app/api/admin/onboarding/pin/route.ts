@@ -19,7 +19,7 @@ import {
   withDeadline,
   SUPABASE_READ_TIMEOUT_MS_AFTER,
 } from "@/lib/supabase/server";
-import { RETRY_AFTER_SECONDS } from "@/lib/supabase/db-failure";
+import { databaseUnavailableWithBody } from "@/lib/supabase/db-failure";
 
 /**
  * POST /api/admin/onboarding/pin
@@ -100,10 +100,7 @@ function jsonError(status: number, reason: string, extra?: Record<string, unknow
 
 // A database failure: 503 and a retry hint, in this route's own body shape.
 function jsonDatabaseUnavailable(reason: string, extra?: Record<string, unknown>) {
-  return NextResponse.json(
-    { ok: false, reason, ...extra },
-    { status: 503, headers: { "Retry-After": String(RETRY_AFTER_SECONDS) } },
-  );
+  return databaseUnavailableWithBody({ ok: false, reason, ...extra });
 }
 
 export async function POST(request: NextRequest) {

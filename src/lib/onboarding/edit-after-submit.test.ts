@@ -471,7 +471,7 @@ async function main() {
       assert(res.status === 200 && answerOf("business_overview").business_name === "Another Co", "a failed log write never fails the resubmission");
     }
 
-    section("7. versions: the AM link is recorded as 'am', and a failing version write never blocks.");
+    section("7. versions: the AM link is recorded as 'am', a failing version write on a resubmission is a 503 the retry recovers, and it never fails an access save.");
     {
       installStub();
       seed();
@@ -484,10 +484,13 @@ async function main() {
       rpcFails = true;
       db.onboarding_answer_drafts.push({ session_id: SESSION_ID, step_key: "goals_strategy", answers: { success_definition: "Version fails" } });
       const failed = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
-      const failedBody = (await failed.json()) as { success?: boolean; version?: number | null };
-      assert(failed.status === 200 && failedBody.success === true && failedBody.version === null, "resubmit still succeeds with version null");
+      assert(failed.status === 503 && failed.headers.get("retry-after") !== null, "resubmit answers 503 with a retry hint when the version cannot be written, so the base for the next merge is never lost silently");
       assert(answerOf("goals_strategy").success_definition === "Version fails", "the answers are saved");
       assert(db.onboarding_audit_events.some((e) => e.event_type === "version_write_failed"), "the failure is audited");
+      rpcFails = false;
+      const retried = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      const retriedBody = (await retried.json()) as { success?: boolean; version?: number | null };
+      assert(retried.status === 200 && retriedBody.success === true && typeof retriedBody.version === "number", "the retry records the version and succeeds");
 
       installStub();
       seed();
