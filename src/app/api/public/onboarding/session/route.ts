@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { after } from 'next/server';
 import { getSessionByToken, getSessionAnswers, getSessionDrafts, getSignedLogoUrl, recordAuditEvent, recordOpenEvent, getClientById } from '@/lib/supabase/server';
 import { getStepsForVersion } from '@/lib/onboarding/flow-version';
+import { pendingPrefillConfirmation } from '@/lib/onboarding/prefill-confirm';
 import { getSiteIntelligenceSnapshots } from '@/lib/supabase/server';
 import { getSiteIntelligence } from '@/lib/siteIntelligence/analyze';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
@@ -209,15 +210,27 @@ export async function GET(request: NextRequest) {
     // (migration 013). Only a submitted session can have any. A read failure
     // degrades to "no drafts": the wizard then shows the saved answers.
     const draftsByStep: Record<string, Record<string, unknown>> = {};
+    let draftRows: Awaited<ReturnType<typeof getSessionDrafts>> = [];
     if (session.status === 'submitted') {
       try {
-        for (const draft of await getSessionDrafts(session.id)) {
+        draftRows = await getSessionDrafts(session.id);
+        for (const draft of draftRows) {
           draftsByStep[draft.step_key] = draft.answers;
         }
       } catch (err) {
         console.error('[session.GET] drafts read failed:', err instanceof Error ? err.message : err);
       }
     }
+
+    // Saved answers that match the scan and nobody has confirmed. What the
+    // client sees is the saved row, or its held draft once they have edited.
+    const seen = new Map(
+      answers.map((a) => [a.step_key, { step_key: a.step_key, answers: a.answers, answer_sources: a.answer_sources }]),
+    );
+    draftRows.forEach((d) =>
+      seen.set(d.step_key, { step_key: d.step_key, answers: d.answers, answer_sources: d.answer_sources }),
+    );
+    const pendingConfirm = pendingPrefillConfirmation(siteIntelligence?.prefill_map, [...seen.values()]);
 
     const steps = getStepsForVersion(session.flow_version);
 
@@ -273,6 +286,7 @@ export async function GET(request: NextRequest) {
       },
       answers: answersByStep,
       drafts: draftsByStep,
+      pendingConfirm,
       steps: steps.map(step => ({
         key: step.key,
         title: step.title,

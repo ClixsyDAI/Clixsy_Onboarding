@@ -53,6 +53,8 @@ interface SessionPayload {
   answers: Record<string, { answers: Record<string, unknown>; completed: boolean }>;
   /** Unsent edits to a submitted form, by step. Only on a submitted session. */
   drafts?: Record<string, Record<string, unknown>>;
+  /** Saved answers that match the scan's suggestion and have no recorded source, by step. */
+  pendingConfirm?: Record<string, string[]>;
   siteIntelligence: SiteIntelligence | null;
   /** Auto-prefill resume: a linked scan that's in-flight or failed at
    *  load time. Lets the wizard resume polling / show retry instead of
@@ -306,6 +308,7 @@ export default function OnboardingShell({
       <Wizard
         key={editing ? 'edit' : 'main'}
         editMode={editing}
+        pendingConfirm={payload.pendingConfirm}
         token={token}
         initialStep={editing ? 0 : payload.session.currentStep}
         initialAnswers={editing ? mergeDraftsOverAnswers(payload.answers, payload.drafts ?? {}) : payload.answers}

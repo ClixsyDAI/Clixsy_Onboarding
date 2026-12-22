@@ -13,6 +13,7 @@ import AnalyzePanel, { type AnalyzeState } from './AnalyzePanel';
 import { SCAN_CONNECTION_MESSAGE as ANALYZE_CONNECTION_MESSAGE } from '@/lib/siteIntelligence/scan-errors';
 import { clampInitialStep } from '@/lib/onboarding/wizard-state';
 import { stableStringify } from '@/lib/onboarding/answer-diff';
+import { sentAnswerSources } from '@/lib/onboarding/prefill-confirm';
 import { visibleErrors, errorsAfterBlur } from '@/lib/onboarding/field-feedback';
 import ThankYou from './ThankYou';
 import { getTransitionMessage, getWelcomeMessage } from '@/lib/onboarding/transition-messages';
@@ -112,6 +113,8 @@ interface WizardProps {
    * the saved answers) and the last step's button resubmits them.
    */
   editMode?: boolean;
+  /** Saved answers that match the scan's suggestion and have no recorded source, by step. */
+  pendingConfirm?: Record<string, string[]>;
 }
 
 export default function Wizard({
@@ -130,6 +133,7 @@ export default function Wizard({
   amToken = null,
   pendingSiteIntelligence = null,
   editMode = false,
+  pendingConfirm,
 }: WizardProps) {
   // Phase 3 followup: siteIntelligence is now a state value, not just a
   // prop. Initial value comes from the server-side load (admin-flow
@@ -180,6 +184,11 @@ export default function Wizard({
   const typedFieldsRef = useRef<Record<string, Set<string>>>({});
   // Values the scan filled in that the client has not edited or saved yet.
   const suggestedRef = useRef<Record<string, Set<string>>>({});
+  // Saved answers that match the scan's suggestion and have no recorded source;
+  // an explicit save of their step confirms them.
+  const pendingConfirmRef = useRef<Record<string, Set<string>>>(
+    Object.fromEntries(Object.entries(pendingConfirm ?? {}).map(([step, fields]) => [step, new Set(fields)])),
+  );
   const [, setSuggestedVersion] = useState(0);
 
   // -----------------------------------------------------------
@@ -718,7 +727,8 @@ export default function Wizard({
         ? stepAnswers
         : Object.fromEntries(Object.entries(stepAnswers).filter(([field]) => !suggested.has(field)));
     const savedJson = stableStringify(savedAnswers);
-    if (editMode && persistedRef.current[savedKey] === savedJson) {
+    const pending = pendingConfirmRef.current[savedKey];
+    if (editMode && persistedRef.current[savedKey] === savedJson && !(explicit && pending?.size)) {
       return true;
     }
     if (!explicit && Object.keys(savedAnswers).length === 0) {
@@ -727,11 +737,7 @@ export default function Wizard({
       return true;
     }
     const typed = typedFieldsRef.current[savedKey];
-    const answerSources: Record<string, 'typed' | 'accepted_prefill'> = {};
-    for (const field of Object.keys(savedAnswers)) {
-      if (typed?.has(field)) answerSources[field] = 'typed';
-      else if (suggested?.has(field)) answerSources[field] = 'accepted_prefill';
-    }
+    const answerSources = sentAnswerSources({ fields: Object.keys(savedAnswers), typed, suggested, pending, explicit });
     const wasDirty = dirtyStepsRef.current.delete(savedKey);
     pendingSaveRef.current = false;
     setIsSaving(true);
@@ -769,6 +775,7 @@ export default function Wizard({
       }
 
       persistedRef.current[savedKey] = savedJson;
+      if (explicit && pending) for (const field of Object.keys(savedAnswers)) pending.delete(field);
       if (explicit && suggestedRef.current[savedKey]?.size) {
         suggestedRef.current[savedKey] = new Set();
         setSuggestedVersion((v) => v + 1);
