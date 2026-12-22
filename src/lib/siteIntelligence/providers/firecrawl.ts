@@ -3,7 +3,7 @@ import type { Evidence } from '../schemas';
 import { getFirecrawlKey } from '../config';
 import { extractColorsFromHtml, extractFontsFromHtml } from '../branding-extractor';
 import { extractPhoneFromHtml } from '../phone-extractor';
-import { fetchFirstPartyStyle } from '../first-party-style';
+import { fetchFirstPartyStyle, type FirstPartyReport } from '../first-party-style';
 import { sanitiseBrandName, extractJsonLdName, extractSiteNames } from '../brand-name-sanitiser';
 import {
   sanitiseLocations,
@@ -731,7 +731,12 @@ cms_platform per the schema.`,
     ];
     const pageAddresses = [...siteAddresses, ...extractStreetAddresses(pageVisibleText)];
     let addressText = addressSearchText(addressParts);
-    const firstPartyStyle = await fetchFirstPartyStyle(websiteUrl, Math.min(6_000, remainingMs()));
+    const firstPartyReport: FirstPartyReport = {};
+    const firstPartyStyle = await fetchFirstPartyStyle(websiteUrl, Math.min(6_000, remainingMs()), firstPartyReport);
+    const phonesOf = (html: string) => { try { return extractPhoneFromHtml(html).slice(0, 3).map((p) => `${p.phone}@${p.source}`).join(',') || 'none'; } catch { return 'error'; } };
+    console.log(`[Firecrawl] homepage copies: markdown=${homepageMarkdown.length} rawHtml=${homepageHtml.length} phones(rawHtml)=${phonesOf(homepageHtml)} phones(markdown)=${homepagePhone(homepageMarkdown) ?? 'none'}`);
+    console.log(`[Firecrawl] first-party fetch: ${firstPartyStyle ? 'ok' : 'unusable'} status=${firstPartyReport.status ?? 'none'} bytes=${firstPartyReport.bytes ?? 0} type=${firstPartyReport.contentType ?? 'none'} reason=${firstPartyReport.reason ?? 'none'} ms=${firstPartyReport.ms ?? 0} budgetLeftMs=${remainingMs()} phones(served)=${firstPartyStyle ? phonesOf(firstPartyStyle) : 'n/a'}`);
+    let phoneSource = 'none';
     let phoneCorpus = [visibleMarkdownText(homepageMarkdown), ...[...homepageMarkdown.matchAll(/tel:\s*([+()\d\s.%-]{10,20})/gi)].map((m) => m[1]), phoneEvidenceText(homepageHtml), phoneEvidenceText(firstPartyStyle ?? ''), pageTitle, metaText].join('\n');
 
     const fontSource = firstPartyStyle ?? homepageHtml;
@@ -795,7 +800,7 @@ cms_platform per the schema.`,
             }
           }
         }
-        if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, phoneCorpus))) phone = d.phone;
+        if (d.phone && typeof d.phone === 'string' && grounded('phone', isGroundedPhone(d.phone, phoneCorpus))) { phone = d.phone; phoneSource = 'model-json'; }
         if (d.email && typeof d.email === 'string' && grounded('email', isGroundedEmail(d.email, corpus))) email = d.email;
         const wholeAddress = typeof d.address === 'string' ? groundAddress(d.address, addressText, pageAddresses) : undefined;
         if (d.address && typeof d.address === 'string' && grounded('address', !!wholeAddress)) address = wholeAddress;
@@ -892,7 +897,7 @@ cms_platform per the schema.`,
           locations = cleanParsedLocs;
           console.log(`[Firecrawl] Parsed ${locations.length} locations from markdown (after sanitise)`);
         }
-        if (!phone) phone = homepagePhone(homepageMarkdown) ?? parsed.phone;
+        if (!phone) { const home = homepagePhone(homepageMarkdown); phone = home ?? parsed.phone; if (phone) phoneSource = home ? 'homepage-markdown' : 'subpage'; }
         if (!email && parsed.email) email = parsed.email;
         if (!address && parsed.address) address = groundAddress(parsed.address, addressText, pageAddresses);
         if (!businessSummary && parsed.businessSummary && pageHasBodyBeyond(parsed.businessSummary, visibleMarkdownText(homepageMarkdown)) && isGroundedSummary(parsed.businessSummary, allVisibleText)) {
@@ -968,7 +973,8 @@ cms_platform per the schema.`,
       // stronger signal than the LLM's prose-level guess.
       try {
         let detPhones = extractPhoneFromHtml(homepageHtml);
-        if (detPhones.length === 0 && firstPartyStyle) detPhones = extractPhoneFromHtml(firstPartyStyle);
+        let detFrom = 'rendered';
+        if (detPhones.length === 0 && firstPartyStyle) { detPhones = extractPhoneFromHtml(firstPartyStyle); detFrom = 'served'; }
         if (detPhones.length > 0) {
           const top = detPhones[0];
           if (!phone || phone.replace(/\D/g, '').slice(-10) !== top.digits) {
@@ -976,6 +982,9 @@ cms_platform per the schema.`,
               `[Firecrawl] Phone override: deterministic ${top.phone} (${top.source} @ ${top.confidence}) replaces LLM ${phone || '(none)'}`
             );
             phone = top.phone;
+            phoneSource = `deterministic-${detFrom}:${top.source}`;
+          } else {
+            phoneSource = `${phoneSource}+deterministic-${detFrom}-agrees`;
           }
         }
       } catch (err) {
@@ -1044,6 +1053,7 @@ cms_platform per the schema.`,
       console.log(`[Firecrawl] brand_name sanitised: "${brandBeforeSanitise}" → "${brandName}"`);
     }
 
+    console.log(`[Firecrawl] phone: value=${phone ?? 'none'} source=${phone ? phoneSource : 'none'}`);
     console.log(`[Firecrawl] Final: brand="${brandName}", services=${services.length}, locations=${locations.length}, screenshot=${!!screenshotUrl}, cms=${cmsDetected || 'none'}, colors=${colors.length}, fonts=${fonts.length}`);
 
     return {
