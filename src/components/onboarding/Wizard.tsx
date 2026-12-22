@@ -173,10 +173,8 @@ export default function Wizard({
   const [attempted, setAttempted] = useState(false);
   const [savingKeys, setSavingKeys] = useState<string[]>([]);
   const [exiting, setExiting] = useState(false);
-  const [settledTick, setSettledTick] = useState(0);
-  const inFlightRef = useRef<Record<string, number>>({});
   const outstandingRef = useRef<Set<Promise<boolean>>>(new Set());
-  const deferredRef = useRef<Set<string>>(new Set());
+  const saveQueueRef = useRef<Record<string, Promise<boolean>>>({});
   const [exitFailed, setExitFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
@@ -731,15 +729,25 @@ export default function Wizard({
   // `explicit` is true when the client pressed Next, Save or Submit: that accepts
   // the scan's suggestions on the step. A save caused by a field change or by
   // leaving the step saves only what the client has not left as a suggestion.
-  const saveStep = (completed: boolean, explicit = false): Promise<boolean> => {
-    const p = runSaveStep(completed, explicit);
+  // Saves of one step run one after another, so the newest values always land last.
+  const saveStep = (completed: boolean, explicit = false, key = currentStep.key): Promise<boolean> => {
+    setSavingKeys((keys) => [...keys, key]);
+    const p = (saveQueueRef.current[key] ?? Promise.resolve(true)).then(() => runSaveStep(key, completed, explicit));
+    saveQueueRef.current[key] = p;
     outstandingRef.current.add(p);
-    void p.finally(() => outstandingRef.current.delete(p));
+    void p.finally(() => {
+      outstandingRef.current.delete(p);
+      if (saveQueueRef.current[key] === p) delete saveQueueRef.current[key];
+      setSavingKeys((keys) => {
+        const at = keys.indexOf(key);
+        return at < 0 ? keys : [...keys.slice(0, at), ...keys.slice(at + 1)];
+      });
+    });
     return p;
   };
 
-  const runSaveStep = async (completed: boolean, explicit = false): Promise<boolean> => {
-    const savedKey = currentStep.key;
+  const runSaveStep = async (savedKey: string, completed: boolean, explicit: boolean): Promise<boolean> => {
+    const stepAnswers = answers[savedKey] || {};
     const suggested = suggestedRef.current[savedKey];
     const savedAnswers =
       explicit || !suggested?.size
@@ -759,9 +767,8 @@ export default function Wizard({
     const answerSources = sentAnswerSources({ fields: Object.keys(savedAnswers), typed, suggested, pending, explicit });
     const wasDirty = dirtyStepsRef.current.delete(savedKey);
     pendingSaveRef.current = false;
-    inFlightRef.current[savedKey] = (inFlightRef.current[savedKey] ?? 0) + 1;
-    setSavingKeys((keys) => [...keys, savedKey]);
     setSavedKey(null);
+    setExitFailed(false);
     setSaveError(null);
     const stillViewing = () => viewedStepKeyRef.current === savedKey;
 
@@ -775,25 +782,32 @@ export default function Wizard({
         },
         body: JSON.stringify({
           token,
-          stepKey: currentStep.key,
-          stepIndex: currentStepIndex,
+          stepKey: savedKey,
+          stepIndex: steps.findIndex((step) => step.key === savedKey),
           answers: savedAnswers,
           completed,
           answerSources,
         }),
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        if (data.validationErrors && stillViewing()) {
-          setErrors(data.validationErrors);
+      let data: { error?: unknown; validationErrors?: Record<string, string> } | null = null;
+      if ((response.headers.get('content-type') ?? '').includes('json')) {
+        try {
+          data = await response.json();
+        } catch {
+          data = null;
         }
-        throw new Error(data.error || 'Failed to save');
       }
 
-      if (completed && !completedStepsState.includes(currentStep.key)) {
-        setCompletedStepsState((prev) => [...prev, currentStep.key]);
+      if (!response.ok || !data) {
+        if (data?.validationErrors && stillViewing()) {
+          setErrors(data.validationErrors);
+        }
+        throw new Error(typeof data?.error === 'string' && data.error ? data.error : SAVE_OFFLINE_MESSAGE);
+      }
+
+      if (completed && !completedStepsState.includes(savedKey)) {
+        setCompletedStepsState((prev) => [...prev, savedKey]);
       }
 
       persistedRef.current[savedKey] = savedJson;
@@ -808,13 +822,6 @@ export default function Wizard({
       if (wasDirty) dirtyStepsRef.current.add(savedKey);
       if (stillViewing()) setSaveError(error instanceof TypeError ? SAVE_OFFLINE_MESSAGE : error instanceof Error ? error.message : 'Failed to save. Please try again.');
       return false;
-    } finally {
-      inFlightRef.current[savedKey] -= 1;
-      setSavingKeys((keys) => {
-        const at = keys.indexOf(savedKey);
-        return at < 0 ? keys : [...keys.slice(0, at), ...keys.slice(at + 1)];
-      });
-      setSettledTick((t) => t + 1);
     }
   };
 
@@ -926,11 +933,19 @@ export default function Wizard({
     pendingSaveRef.current = false;
     setExitFailed(false);
     const others = [...outstandingRef.current];
+    const unsaved = [...dirtyStepsRef.current].filter(
+      (key) => key !== currentStep.key && key !== 'submit' && Object.keys(answers[key] || {}).length > 0,
+    );
     setExiting(true);
-    const results = await Promise.all([...others, saveStep(completedStepsState.includes(currentStep.key), true)]);
+    const results = await Promise.all([
+      ...others,
+      ...unsaved.map((key) => saveStep(completedStepsState.includes(key), false, key)),
+      saveStep(completedStepsState.includes(currentStep.key), true),
+    ]);
     setExiting(false);
     if (results.every(Boolean)) setHasExited(true);
     else {
+      setSavedKey(null);
       setSaveError((prev) => prev ?? SAVE_OFFLINE_MESSAGE);
       setExitFailed(true);
     }
@@ -1000,10 +1015,6 @@ export default function Wizard({
     const timeout = setTimeout(() => {
       // Race guard: the submit step's completed=true is owned solely by handleSubmit — never autosave it.
       if (Object.keys(stepAnswers).length > 0 && !currentStep.isReviewStep && currentStep.key !== 'submit' && pendingSaveRef.current) {
-        if (inFlightRef.current[currentStep.key] > 0) {
-          deferredRef.current.add(currentStep.key);
-          return;
-        }
         pendingSaveRef.current = false;
         const isAlreadyCompleted = completedStepsState.includes(currentStep.key);
         saveStep(isAlreadyCompleted);
@@ -1012,21 +1023,6 @@ export default function Wizard({
 
     return () => clearTimeout(timeout);
   }, [stepAnswers]);
-
-  // An edit made while a save of the same step was in flight waits for it, then saves.
-  useEffect(() => {
-    for (const key of [...deferredRef.current]) {
-      if (key !== currentStep.key) {
-        deferredRef.current.delete(key);
-      } else if (!(inFlightRef.current[key] > 0)) {
-        deferredRef.current.delete(key);
-        if (dirtyStepsRef.current.has(key) && Object.keys(stepAnswers).length > 0) {
-          pendingSaveRef.current = false;
-          saveStep(completedStepsState.includes(key));
-        }
-      }
-    }
-  }, [settledTick]);
 
   // Navigate to step - allow navigation to any step.
   //
@@ -1518,7 +1514,7 @@ export default function Wizard({
           {/* Content Card */}
           <div className="bg-[var(--card)] rounded-xl shadow-sm border border-[var(--border2)] p-6">
             {/* Error Banner */}
-            {saveError && (
+            {saveError && !exitFailed && (
               <div className="mb-6 p-4 bg-[var(--red-soft)] border border-[var(--red)] rounded-lg">
                 <div className="flex items-center gap-2">
                   <svg className="w-5 h-5 text-[var(--red)]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1602,7 +1598,7 @@ export default function Wizard({
                   </svg>
                   Saving...
                 </span>
-              ) : savedKey === currentStep.key && !dirtyStepsRef.current.has(currentStep.key) ? (
+              ) : savedKey === currentStep.key && !exitFailed && !dirtyStepsRef.current.has(currentStep.key) ? (
                 <span className="flex items-center gap-2 text-sm text-[var(--green)]">
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />

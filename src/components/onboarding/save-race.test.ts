@@ -8,12 +8,17 @@
 // 5. After an awaited Next, no render of the new step says Saved.
 // 6. A failed save clears Saved and shows a plain message, not the browser's text.
 // 7. A pre-fill card stops saying "We found <suggestion>" once the value differs.
+// 8. A gateway error with an HTML body shows the plain message, never the parser's text.
+// 9. Save and exit saves a step whose earlier save failed, and says saved only when every step is.
+// 10. Save and exit waits for another step's save; if that fails: no Saved, one message.
+// 11. Saves of one step land in order: the newest value is what the server ends with.
+// 12. Save and exit shows Saving while it waits on another step's save and does not leave early.
 // fetch is stubbed; nothing touches the network.
 
 import { JSDOM } from 'jsdom';
 import { createElement, act } from 'react';
 
-console.log('[[SUITE-CONTRACT]] sections=7');
+console.log('[[SUITE-CONTRACT]] sections=12');
 
 let failed = false;
 function assert(cond: boolean, label: string) {
@@ -43,17 +48,30 @@ const realFetch = globalThis.fetch;
 let saveStatus = 200;
 let saveDelayMs = 0;
 let failNetwork = false;
+type Reply = { status?: number; delay?: number; body?: string; type?: string };
+let saveRule: ((body: Save, n: number) => Reply) | null = null;
+let db: Record<string, Record<string, unknown>> = {};
 function stubFetch() {
   saves = [];
   saveStatus = 200;
   saveDelayMs = 0;
   failNetwork = false;
+  saveRule = null;
+  db = {};
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input), 'http://localhost').pathname;
     if (path === '/api/public/onboarding/save-step') {
       if (failNetwork) throw new TypeError('Failed to fetch');
       saves.push(JSON.parse(String(init?.body)));
-      const delay = saveDelayMs;
+      const sent = saves[saves.length - 1];
+      const rule = saveRule ? saveRule(sent, saves.length) : {};
+      const delay = rule.delay ?? saveDelayMs;
+      if (saveRule) {
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        const status = rule.status ?? 200;
+        if (status === 200 && rule.body === undefined) db[sent.stepKey] = sent.answers;
+        return new Response(rule.body ?? JSON.stringify(status === 200 ? { success: true } : { error: 'Failed to save answers' }), { status, headers: { 'Content-Type': rule.type ?? 'application/json' } });
+      }
       if (delay) await new Promise((r) => setTimeout(r, delay));
       return new Response(JSON.stringify(saveStatus === 200 ? { success: true, currentStep: 1 } : { error: 'Failed to save answers' }), { status: saveStatus, headers: { 'Content-Type': 'application/json' } });
     }
@@ -76,7 +94,7 @@ async function type(name: string, value: string) {
   });
 }
 
-async function open(siteIntelligence?: unknown, businessOverview: Record<string, unknown> = { physical_address: '1 Main St' }, initialStep = 2) {
+async function open(siteIntelligence?: unknown, businessOverview: Record<string, unknown> = { physical_address: '1 Main St' }, initialStep = 2, extraProps: Record<string, unknown> = {}, goalsAnswers: Record<string, unknown> = {}) {
   stubFetch();
   const { default: Wizard } = await import('./Wizard');
   const { createRoot } = await import('react-dom/client');
@@ -90,11 +108,13 @@ async function open(siteIntelligence?: unknown, businessOverview: Record<string,
       initialAnswers: {
         primary_contact: { answers: { website_url: 'walklaw.example' }, completed: true },
         business_overview: { answers: businessOverview, completed: false },
+        ...(Object.keys(goalsAnswers).length ? { goals_strategy: { answers: goalsAnswers, completed: false } } : {}),
       },
       sessionStatus: 'in_progress',
       flowVersion: 'v2',
       welcomeWizardSeen: true,
       siteIntelligence,
+      ...extraProps,
     } as never));
   });
   await wait(3200);
@@ -206,11 +226,99 @@ async function main() {
     root = await open({ prefill_map: prefill, question_overrides: overrides }, { business_name: 'Clixsy Test Co', physical_address: '1 Main St' });
     assert(document.body.textContent!.includes('Clixsy Test Co') && !document.body.textContent!.includes('We found your business name'), 'an edited value gets the neutral question');
     await act(async () => { root.unmount(); });
+
+    const exitScreen = () => !!document.querySelector('[data-save-exit-screen]');
+    const friendly = "Couldn't save. Check your connection and try again.";
+    const count = (hay: string, needle: string) => hay.split(needle).length - 1;
+
+    console.log('--- 8. a gateway error with an HTML body shows the plain message ---');
+    for (const [label, reply] of [['an HTML 502', { status: 502, body: '<html>Bad Gateway</html>', type: 'text/html' }], ['a 200 that is not JSON', { status: 200, body: '<html>oops</html>', type: 'application/json' }]] as const) {
+      root = await open();
+      saveRule = () => reply;
+      await act(async () => { buttonByText('Save and exit')!.click(); });
+      await wait(300);
+      assert(footer().includes(friendly) && !document.body.textContent!.includes('Unexpected token'), `${label}: the plain message, not the parser text`);
+      assert(!exitScreen() && !footer().includes('Saved'), `${label}: still on the form, no Saved`);
+      await act(async () => { root.unmount(); });
+    }
+
+    console.log('--- 9. Save and exit saves a step whose earlier save failed ---');
+    root = await open(undefined, undefined, 3);
+    let goalsFail = true;
+    saveRule = (b) => (b.stepKey === 'goals_strategy' && goalsFail ? { status: 500 } : {});
+    await type('success_definition', 'More signed cases');
+    await wait(1300);
+    assert(!db.goals_strategy, 'the autosave of the goals step failed');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(600);
+    goalsFail = false;
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(600);
+    assert(db.goals_strategy?.success_definition === 'More signed cases', 'the goals edit reached the server');
+    assert(exitScreen(), 'the exit screen shows once every step is saved');
+    await act(async () => { root.unmount(); });
+    root = await open(undefined, undefined, 3);
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { status: 500 } : {});
+    await type('success_definition', 'More signed cases');
+    await wait(1300);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(600);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(600);
+    assert(!exitScreen() && footer().includes(friendly), 'a step that still cannot be saved keeps the client on the form with the message');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 10. Save and exit waits for another step save, and says so when it fails ---');
+    root = await open(undefined, undefined, 3);
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { delay: 1500, status: 500 } : {});
+    await type('success_definition', 'More signed cases');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(400);
+    assert(!exitScreen(), 'the exit waits while the other step save is still in flight');
+    await wait(2500);
+    assert(!exitScreen() && !footer().includes('Saved'), 'the other save failed: no exit screen and no Saved');
+    assert(count(document.body.textContent!, friendly) === 1, 'the message is shown once');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 11. saves of one step land in order ---');
+    root = await open(undefined, undefined, 3);
+    saveRule = (_b, n) => (n === 1 ? { delay: 1500 } : {});
+    await type('success_definition', 'S2a');
+    await wait(1000);
+    await type('success_definition', 'S2b');
+    await wait(3500);
+    assert(db.goals_strategy?.success_definition === 'S2b', 'two autosaves: the server ends with the newest value');
+    await act(async () => { root.unmount(); });
+    root = await open(undefined, undefined, 3);
+    saveRule = (_b, n) => (n === 1 ? { delay: 1500 } : {});
+    await type('success_definition', 'S2a');
+    await wait(1000);
+    await type('success_definition', 'S2b');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(3500);
+    assert(db.goals_strategy?.success_definition === 'S2b', 'an autosave then Back: the server ends with the newest value');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 12. Save and exit shows Saving while it waits on another step ---');
+    root = await open(undefined, undefined, 3, { editMode: true, sessionStatus: 'submitted' }, { success_definition: 'Old goal' });
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { delay: 1500 } : {});
+    await type('success_definition', 'New goal');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(300);
+    assert(footer().includes('Saving') && !exitScreen(), 'it says Saving and has not left while the other step saves');
+    await wait(1800);
+    assert(exitScreen(), 'it leaves once the other step is saved');
+    await act(async () => { root.unmount(); });
   } finally {
     console.error = origError;
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=7');
+  console.log('[[SUITE-END]] sections=12');
   process.exit(failed ? 1 : 0);
 }
 
