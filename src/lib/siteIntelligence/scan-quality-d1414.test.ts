@@ -50,12 +50,16 @@ interface ScanOptions {
   rawHtml?: string;
   /** Pages the map lists, with the markdown Firecrawl returns for each. */
   pages?: Record<string, string>;
+  /** Every URL the scan asked for. */
+  seen?: string[];
 }
 async function scan(url: string, html: string, json: Record<string, unknown>, title: string, opts: ScanOptions = {}) {
   let first = true;
   globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
     const target = String(input);
+    opts.seen?.push(target);
     if (opts.served && target in opts.served) {
+      if (opts.served[target].startsWith('redirect:')) return new Response(null, { status: 302, headers: { location: opts.served[target].slice(9) } });
       return new Response(opts.served[target], { status: 200, headers: { 'content-type': target.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' } });
     }
     if (target.endsWith('/v2/map')) return new Response(JSON.stringify({ success: true, links: Object.keys(opts.pages ?? {}).map((u) => ({ url: u })) }), { status: 200 });
@@ -223,6 +227,22 @@ async function main() {
       const detFonts = det.branding?.fonts ?? [];
       assert(!detFonts.includes('Open Sans'), `the CSS extractor does not report the widget's font either (got ${detFonts.join(' | ')})`);
       assert(detFonts.includes('Archivo'), `the CSS extractor finds the site's own font in its stylesheet (got ${detFonts.join(' | ')})`);
+      const private1 = ['http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data/', 'http://localhost:8080/', 'https://evil.example.net/'];
+      for (const target of private1) {
+        const seen: string[] = [];
+        const via = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law', fonts: ['Archivo'] }, 'Andrew Pickett Law', {
+          served: { 'https://www.andrewpickettlaw.com': `redirect:${target}`, [target]: served },
+          seen,
+        });
+        assert(!seen.includes(target), `a redirect to ${target} is not followed`);
+        assert(via.insights?.brand_name === 'Andrew Pickett Law', `the scan still completes after a redirect to ${target} (got ${via.insights?.brand_name})`);
+      }
+      const hops: string[] = [];
+      await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law' }, 'Andrew Pickett Law', {
+        served: { 'https://www.andrewpickettlaw.com': 'redirect:https://www.andrewpickettlaw.com/a', 'https://www.andrewpickettlaw.com/a': 'redirect:https://www.andrewpickettlaw.com/b', 'https://www.andrewpickettlaw.com/b': 'redirect:https://www.andrewpickettlaw.com/c', 'https://www.andrewpickettlaw.com/c': 'redirect:https://www.andrewpickettlaw.com/d', 'https://www.andrewpickettlaw.com/d': served },
+        seen: hops,
+      });
+      assert(!hops.includes('https://www.andrewpickettlaw.com/d'), 'no more than 3 redirects are followed');
       const blocked = await scan('https://www.andrewpickettlaw.com', rendered, { business_name: 'Andrew Pickett Law', fonts: ['Open Sans'] }, 'Andrew Pickett Law', {
         served: { 'https://www.andrewpickettlaw.com': '<html><head><title>Attention Required! | Cloudflare</title></head></html>' },
       });

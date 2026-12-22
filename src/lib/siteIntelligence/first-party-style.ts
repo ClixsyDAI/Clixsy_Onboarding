@@ -23,11 +23,26 @@ function isPrivateHost(host: string): boolean {
   return h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || !h.includes('.');
 }
 
-async function getText(url: string, timeoutMs: number, maxBytes: number): Promise<{ url: string; text: string; type: string } | undefined> {
+const MAX_REDIRECTS = 3;
+
+/** Fetches a first-party URL, following at most 3 redirects itself and re-checking the host and the site on every hop. */
+async function getText(url: string, site: string, deadline: number, maxBytes: number): Promise<{ url: string; text: string; type: string } | undefined> {
   try {
-    const res = await fetch(url, { headers: { 'user-agent': USER_AGENT, accept: 'text/html,text/css,*/*' }, signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
-    if (!res.ok) return undefined;
-    return { url: res.url || url, text: (await res.text()).slice(0, maxBytes), type: res.headers.get('content-type') ?? '' };
+    let current = url;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const u = new URL(current);
+      if (!/^https?:$/.test(u.protocol) || isPrivateHost(u.hostname) || !isFirstPartyHost(u.hostname, site)) return undefined;
+      const res = await fetch(current, { headers: { 'user-agent': USER_AGENT, accept: 'text/html,text/css,*/*' }, signal: AbortSignal.timeout(Math.max(500, deadline - Date.now())), redirect: 'manual' });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) return undefined;
+        current = new URL(location, current).href;
+        continue;
+      }
+      if (!res.ok) return undefined;
+      return { url: current, text: (await res.text()).slice(0, maxBytes), type: res.headers.get('content-type') ?? '' };
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -40,12 +55,10 @@ export async function fetchFirstPartyStyle(pageUrl: string, budgetMs = STYLE_BUD
   if (!/^https?:$/.test(site.protocol) || isPrivateHost(site.hostname)) return undefined;
   const base = siteName(site.hostname);
   const deadline = Date.now() + budgetMs;
-  const left = () => Math.max(500, deadline - Date.now());
 
-  const page = await getText(pageUrl, left(), MAX_HTML_BYTES);
+  const page = await getText(pageUrl, base, deadline, MAX_HTML_BYTES);
   if (!page || !/html/i.test(page.type) || !/<head|<html/i.test(page.text)) return undefined;
   if (/<title>[^<]*(?:attention required|just a moment|access denied)/i.test(page.text)) return undefined;
-  if (!isFirstPartyHost(new URL(page.url).hostname, base)) return undefined;
 
   const hrefs: string[] = [];
   for (const m of page.text.matchAll(/<link\b[^>]*>/gi)) {
@@ -57,7 +70,7 @@ export async function fetchFirstPartyStyle(pageUrl: string, budgetMs = STYLE_BUD
       if (/^https?:$/.test(u.protocol) && isFirstPartyHost(u.hostname, base) && !isPrivateHost(u.hostname) && !hrefs.includes(u.href)) hrefs.push(u.href);
     } catch { /* skip */ }
   }
-  const sheets = await Promise.all(hrefs.slice(0, MAX_STYLESHEETS).map((h) => getText(h, left(), MAX_CSS_BYTES)));
+  const sheets = await Promise.all(hrefs.slice(0, MAX_STYLESHEETS).map((h) => getText(h, base, deadline, MAX_CSS_BYTES)));
   const css = sheets.filter((s): s is NonNullable<typeof s> => !!s && /css|text\/plain/i.test(s.type)).map((s) => `<style>${s.text}</style>`);
   return [page.text, ...css].join('\n');
 }
