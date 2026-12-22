@@ -117,6 +117,8 @@ interface WizardProps {
   pendingConfirm?: Record<string, string[]>;
 }
 
+const SAVE_OFFLINE_MESSAGE = "Couldn't save. Check your connection and try again.";
+
 export default function Wizard({
   token,
   initialStep,
@@ -169,8 +171,12 @@ export default function Wizard({
   // pressed Next/Submit. Errors only show for used fields until then.
   const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({});
   const [attempted, setAttempted] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [savingKeys, setSavingKeys] = useState<string[]>([]);
+  const [exiting, setExiting] = useState(false);
+  const [settledTick, setSettledTick] = useState(0);
+  const inFlightRef = useRef<Record<string, number>>({});
+  const outstandingRef = useRef<Set<Promise<boolean>>>(new Set());
+  const deferredRef = useRef<Set<string>>(new Set());
   const [exitFailed, setExitFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
@@ -251,7 +257,7 @@ export default function Wizard({
   const [transitionMessage, setTransitionMessage] = useState<TransitionMessage | null>(null);
   const pendingStepRef = useRef<number | null>(null);
   const pendingSubmitRef = useRef(false);
-  const [lastSaved, setLastSaved] = useState<Date | null>(null);
+  const [savedKey, setSavedKey] = useState<string | null>(null);
   const viewedStepKeyRef = useRef<string | undefined>(undefined);
   const [hasExited, setHasExited] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(sessionStatus === 'submitted' && !editMode);
@@ -274,6 +280,7 @@ export default function Wizard({
   const [canScrollRight, setCanScrollRight] = useState(true);
 
   const currentStep = steps[currentStepIndex];
+  const isSaving = savingKeys.includes(currentStep?.key);
   const stepAnswers = answers[currentStep?.key] || {};
   const suggestedFields = new Set(suggestedRef.current[currentStep?.key] ?? []);
 
@@ -706,7 +713,7 @@ export default function Wizard({
   useEffect(() => {
     setTouchedFields({});
     setAttempted(false);
-    setLastSaved(null);
+    setSavedKey(null);
     setExitFailed(false);
     viewedStepKeyRef.current = steps[currentStepIndex]?.key;
   }, [currentStepIndex]);
@@ -724,7 +731,14 @@ export default function Wizard({
   // `explicit` is true when the client pressed Next, Save or Submit: that accepts
   // the scan's suggestions on the step. A save caused by a field change or by
   // leaving the step saves only what the client has not left as a suggestion.
-  const saveStep = async (completed: boolean, explicit = false): Promise<boolean> => {
+  const saveStep = (completed: boolean, explicit = false): Promise<boolean> => {
+    const p = runSaveStep(completed, explicit);
+    outstandingRef.current.add(p);
+    void p.finally(() => outstandingRef.current.delete(p));
+    return p;
+  };
+
+  const runSaveStep = async (completed: boolean, explicit = false): Promise<boolean> => {
     const savedKey = currentStep.key;
     const suggested = suggestedRef.current[savedKey];
     const savedAnswers =
@@ -745,8 +759,9 @@ export default function Wizard({
     const answerSources = sentAnswerSources({ fields: Object.keys(savedAnswers), typed, suggested, pending, explicit });
     const wasDirty = dirtyStepsRef.current.delete(savedKey);
     pendingSaveRef.current = false;
-    setIsSaving(true);
-    setSavingKey(savedKey);
+    inFlightRef.current[savedKey] = (inFlightRef.current[savedKey] ?? 0) + 1;
+    setSavingKeys((keys) => [...keys, savedKey]);
+    setSavedKey(null);
     setSaveError(null);
     const stillViewing = () => viewedStepKeyRef.current === savedKey;
 
@@ -787,15 +802,19 @@ export default function Wizard({
         suggestedRef.current[savedKey] = new Set();
         setSuggestedVersion((v) => v + 1);
       }
-      if (stillViewing()) setLastSaved(new Date());
+      if (stillViewing()) setSavedKey(savedKey);
       return true;
     } catch (error) {
       if (wasDirty) dirtyStepsRef.current.add(savedKey);
-      if (stillViewing()) setSaveError(error instanceof Error ? error.message : 'Failed to save. Please try again.');
+      if (stillViewing()) setSaveError(error instanceof TypeError ? SAVE_OFFLINE_MESSAGE : error instanceof Error ? error.message : 'Failed to save. Please try again.');
       return false;
     } finally {
-      setIsSaving(false);
-      setSavingKey(null);
+      inFlightRef.current[savedKey] -= 1;
+      setSavingKeys((keys) => {
+        const at = keys.indexOf(savedKey);
+        return at < 0 ? keys : [...keys.slice(0, at), ...keys.slice(at + 1)];
+      });
+      setSettledTick((t) => t + 1);
     }
   };
 
@@ -906,9 +925,15 @@ export default function Wizard({
   const handleSaveAndExit = async () => {
     pendingSaveRef.current = false;
     setExitFailed(false);
-    const saved = await saveStep(completedStepsState.includes(currentStep.key), true);
-    if (saved) setHasExited(true);
-    else setExitFailed(true);
+    const others = [...outstandingRef.current];
+    setExiting(true);
+    const results = await Promise.all([...others, saveStep(completedStepsState.includes(currentStep.key), true)]);
+    setExiting(false);
+    if (results.every(Boolean)) setHasExited(true);
+    else {
+      setSaveError((prev) => prev ?? SAVE_OFFLINE_MESSAGE);
+      setExitFailed(true);
+    }
   };
 
   // Handle submit
@@ -974,7 +999,11 @@ export default function Wizard({
 
     const timeout = setTimeout(() => {
       // Race guard: the submit step's completed=true is owned solely by handleSubmit — never autosave it.
-      if (Object.keys(stepAnswers).length > 0 && !isSaving && !currentStep.isReviewStep && currentStep.key !== 'submit' && pendingSaveRef.current) {
+      if (Object.keys(stepAnswers).length > 0 && !currentStep.isReviewStep && currentStep.key !== 'submit' && pendingSaveRef.current) {
+        if (inFlightRef.current[currentStep.key] > 0) {
+          deferredRef.current.add(currentStep.key);
+          return;
+        }
         pendingSaveRef.current = false;
         const isAlreadyCompleted = completedStepsState.includes(currentStep.key);
         saveStep(isAlreadyCompleted);
@@ -983,6 +1012,21 @@ export default function Wizard({
 
     return () => clearTimeout(timeout);
   }, [stepAnswers]);
+
+  // An edit made while a save of the same step was in flight waits for it, then saves.
+  useEffect(() => {
+    for (const key of [...deferredRef.current]) {
+      if (key !== currentStep.key) {
+        deferredRef.current.delete(key);
+      } else if (!(inFlightRef.current[key] > 0)) {
+        deferredRef.current.delete(key);
+        if (dirtyStepsRef.current.has(key) && Object.keys(stepAnswers).length > 0) {
+          pendingSaveRef.current = false;
+          saveStep(completedStepsState.includes(key));
+        }
+      }
+    }
+  }, [settledTick]);
 
   // Navigate to step - allow navigation to any step.
   //
@@ -1550,7 +1594,7 @@ export default function Wizard({
 
             {/* Save Status Indicator */}
             <div className="flex flex-wrap items-center justify-end gap-3">
-              {isSaving && savingKey === currentStep.key ? (
+              {isSaving || exiting ? (
                 <span className="flex items-center gap-2 text-sm text-[var(--muted)]">
                   <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
@@ -1558,7 +1602,7 @@ export default function Wizard({
                   </svg>
                   Saving...
                 </span>
-              ) : lastSaved && !dirtyStepsRef.current.has(currentStep.key) ? (
+              ) : savedKey === currentStep.key && !dirtyStepsRef.current.has(currentStep.key) ? (
                 <span className="flex items-center gap-2 text-sm text-[var(--green)]">
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
@@ -1570,7 +1614,7 @@ export default function Wizard({
                 <button
                   type="button"
                   onClick={handleSaveAndExit}
-                  disabled={isSaving || transitioning}
+                  disabled={isSaving || exiting || transitioning}
                   className="text-sm font-semibold text-[var(--muted)] underline hover:text-[var(--text)] disabled:opacity-50 whitespace-nowrap"
                 >
                   Save and exit

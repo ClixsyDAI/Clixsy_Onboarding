@@ -3,12 +3,17 @@
 // D14.15 fix round 1. The real Wizard in a DOM.
 // 1. A save that resolves after the client has left the step does not mark the new step Saved or Saving.
 // 2. A failed Save and exit shows its message in the footer, next to the button.
+// 3. An edit on the new step while the old step's save is in flight is still saved.
+// 4. The new step's Next and Save and exit are not disabled by the old step's save.
+// 5. After an awaited Next, no render of the new step says Saved.
+// 6. A failed save clears Saved and shows a plain message, not the browser's text.
+// 7. A pre-fill card stops saying "We found <suggestion>" once the value differs.
 // fetch is stubbed; nothing touches the network.
 
 import { JSDOM } from 'jsdom';
 import { createElement, act } from 'react';
 
-console.log('[[SUITE-CONTRACT]] sections=2');
+console.log('[[SUITE-CONTRACT]] sections=7');
 
 let failed = false;
 function assert(cond: boolean, label: string) {
@@ -32,20 +37,24 @@ win.scrollTo = (() => {}) as typeof win.scrollTo;
 (g as { ResizeObserver: unknown }).ResizeObserver = (win as unknown as { ResizeObserver: unknown }).ResizeObserver;
 (g as { matchMedia: unknown }).matchMedia = (win as unknown as { matchMedia: unknown }).matchMedia;
 
-type Save = { stepKey: string };
+type Save = { stepKey: string; answers: Record<string, unknown> };
 let saves: Save[] = [];
 const realFetch = globalThis.fetch;
 let saveStatus = 200;
 let saveDelayMs = 0;
+let failNetwork = false;
 function stubFetch() {
   saves = [];
   saveStatus = 200;
   saveDelayMs = 0;
+  failNetwork = false;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input), 'http://localhost').pathname;
     if (path === '/api/public/onboarding/save-step') {
+      if (failNetwork) throw new TypeError('Failed to fetch');
       saves.push(JSON.parse(String(init?.body)));
-      if (saveDelayMs) await new Promise((r) => setTimeout(r, saveDelayMs));
+      const delay = saveDelayMs;
+      if (delay) await new Promise((r) => setTimeout(r, delay));
       return new Response(JSON.stringify(saveStatus === 200 ? { success: true, currentStep: 1 } : { error: 'Failed to save answers' }), { status: saveStatus, headers: { 'Content-Type': 'application/json' } });
     }
     return new Response('{}', { status: 200 });
@@ -67,7 +76,7 @@ async function type(name: string, value: string) {
   });
 }
 
-async function open() {
+async function open(siteIntelligence?: unknown, businessOverview: Record<string, unknown> = { physical_address: '1 Main St' }, initialStep = 2) {
   stubFetch();
   const { default: Wizard } = await import('./Wizard');
   const { createRoot } = await import('react-dom/client');
@@ -77,15 +86,16 @@ async function open() {
   await act(async () => {
     root.render(createElement(Wizard, {
       token: 'tok-test',
-      initialStep: 2,
+      initialStep,
       initialAnswers: {
         primary_contact: { answers: { website_url: 'walklaw.example' }, completed: true },
-        business_overview: { answers: { physical_address: '1 Main St' }, completed: false },
+        business_overview: { answers: businessOverview, completed: false },
       },
       sessionStatus: 'in_progress',
       flowVersion: 'v2',
       welcomeWizardSeen: true,
-    }));
+      siteIntelligence,
+    } as never));
   });
   await wait(3200);
   return root;
@@ -117,11 +127,90 @@ async function main() {
     assert(footer().includes('Failed to save answers'), 'the error is rendered inside the footer with the button');
     assert(!footer().includes('Saved'), 'the footer does not say Saved');
     await act(async () => { root.unmount(); });
+
+    console.log('--- 3. an edit on the new step during the old step save is saved ---');
+    root = await open(undefined, undefined, 3);
+    saveDelayMs = 1500;
+    await type('success_definition', 'More signed cases');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await type('business_name', 'Dana Walker LLP');
+    saveDelayMs = 0;
+    await wait(2800);
+    assert(saves.some((x) => x.stepKey === 'business_overview' && x.answers.business_name === 'Dana Walker LLP'), 'the edit made while the first save was in flight reached the server');
+    await act(async () => { root.unmount(); });
+    root = await open();
+    saveDelayMs = 1500;
+    await type('business_name', 'First');
+    await wait(1100);
+    assert(saves.length === 1, 'the first autosave is in flight');
+    await type('business_name', 'Second');
+    await wait(3500);
+    assert(saves.length === 2 && saves[1].answers.business_name === 'Second', 'an edit made during a save of the same step is saved after it');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 4. the new step buttons are not disabled by the old step save ---');
+    root = await open(undefined, undefined, 3);
+    saveDelayMs = 1500;
+    await type('success_definition', 'More signed cases');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    assert(saves.length === 1 && !!input('business_name'), 'the old save is in flight and the client is on the new step');
+    assert(!(buttonByText('Next') as HTMLButtonElement).disabled, 'Next is not disabled');
+    assert(!(buttonByText('Save and exit') as HTMLButtonElement).disabled, 'Save and exit is not disabled');
+    await wait(1500);
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 5. no render of the new step says Saved after an awaited Next ---');
+    root = await open(undefined, { physical_address: '1 Main St', business_phone: '(555) 010-1010' });
+    let leaked = false;
+    const watch = new win.MutationObserver(() => {
+      if (!input('business_name') && footer().includes('Saved')) leaked = true;
+    });
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+    await type('business_name', 'Walk Law Group LLP');
+    await wait(1300);
+    assert(footer().includes('Saved'), 'the first step shows Saved after its save');
+    await type('business_name', 'Walk Law Group LLP 2');
+    // Outside act, React runs passive effects in a later task, as a browser does, so a render that
+    // still carries the old step's Saved is visible to the observer.
+    g.IS_REACT_ACT_ENVIRONMENT = false;
+    buttonByText('Next')!.click();
+    await new Promise((r) => setTimeout(r, 4500));
+    g.IS_REACT_ACT_ENVIRONMENT = true;
+    watch.disconnect();
+    assert(saves.length >= 2 && !input('business_name'), 'Next saved the step and moved on');
+    assert(!leaked, 'Saved was never rendered on the new step, not even for one render');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 6. a failed save clears Saved and shows a plain message ---');
+    root = await open();
+    await type('business_name', 'Walk Law Group LLP');
+    await wait(1300);
+    assert(footer().includes('Saved'), 'the autosave succeeded: Saved');
+    failNetwork = true;
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(300);
+    assert(!footer().includes('Saved'), 'the failed save cleared Saved');
+    assert(footer().includes("Couldn't save. Check your connection and try again.") && !footer().includes('Failed to fetch'), 'the footer shows the plain message, not the browser text');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 7. an edited pre-fill card stops saying We found ---');
+    const overrides = {
+      business_name: { label_override: 'We found your business name is "Walk Law Group". Is that correct?', ui_pattern: 'confirmation', original_label: 'Business Name' },
+    };
+    const prefill = { business_name: { suggested_value: 'Walk Law Group', confidence: 0.9, policy: 'autofill', evidence: [] } };
+    root = await open({ prefill_map: prefill, question_overrides: overrides }, { business_name: 'Walk Law Group', physical_address: '1 Main St' });
+    assert(document.body.textContent!.includes('We found your business name is "Walk Law Group"'), 'a value equal to the suggestion keeps the We found wording');
+    await act(async () => { root.unmount(); });
+    root = await open({ prefill_map: prefill, question_overrides: overrides }, { business_name: 'Clixsy Test Co', physical_address: '1 Main St' });
+    assert(document.body.textContent!.includes('Clixsy Test Co') && !document.body.textContent!.includes('We found your business name'), 'an edited value gets the neutral question');
+    await act(async () => { root.unmount(); });
   } finally {
     console.error = origError;
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=2');
+  console.log('[[SUITE-END]] sections=7');
   process.exit(failed ? 1 : 0);
 }
 
