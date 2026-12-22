@@ -275,6 +275,21 @@ function cleanCssFontToken(raw: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * next/font writes a metric-matched fallback face for each web font ("DM Sans Fallback",
+ * or `__DM_Sans_Fallback_3b8f2a` once hashed). That is not a font the site chose; the
+ * family it stands in for is.
+ */
+export function realFontFamily(name: string): string {
+  const real = name
+    .replace(/^__/, '')
+    .replace(/_[0-9a-f]{6,}$/i, '')
+    .replace(/_/g, ' ')
+    .replace(/\s+Fallback$/i, '')
+    .trim();
+  return real || name;
+}
+
 function isUsefulFont(name: string): boolean {
   if (!name) return false;
   const lower = name.toLowerCase();

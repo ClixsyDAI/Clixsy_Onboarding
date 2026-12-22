@@ -1,7 +1,7 @@
 import type { SiteIntelligenceProvider, ProviderResult } from './types';
 import type { Evidence } from '../schemas';
 import { getFirecrawlKey } from '../config';
-import { extractColorsFromHtml, extractFontsFromHtml } from '../branding-extractor';
+import { extractColorsFromHtml, extractFontsFromHtml, realFontFamily } from '../branding-extractor';
 import { extractPhoneFromHtml } from '../phone-extractor';
 import { fetchFirstPartyStyle, type FirstPartyReport } from '../first-party-style';
 import { sanitiseBrandName, extractJsonLdName, extractSiteNames } from '../brand-name-sanitiser';
@@ -14,6 +14,7 @@ import {
 } from '../extraction-sanitisers';
 import {
   extractStreetAddresses,
+  dedupeOfficeAddresses,
   pageHasBodyBeyond,
   buildCorpus,
   detectPlatform,
@@ -922,12 +923,11 @@ cms_platform per the schema.`,
 
     // When the extraction model found an office list (two or more) it can miss some.
     // Every full street address the page itself writes out is added, once per number and ZIP.
-    const officeKey = (a: string) => `${a.match(/\d+/)?.[0]}|${a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1]}`;
-    const haveOffice = new Set(officeAddresses.map(officeKey));
     for (const a of officeAddresses.length >= 2 ? extractStreetAddresses(pageVisibleText) : []) {
       if (officeAddresses.length >= 20) break;
-      if (!haveOffice.has(officeKey(a))) { haveOffice.add(officeKey(a)); officeAddresses.push(a); }
+      officeAddresses.push(a);
     }
+    officeAddresses = dedupeOfficeAddresses(officeAddresses);
 
     // The platform comes from the page source only: a generator meta tag or an
     // asset path that belongs to one platform. The extraction model's guess is not used.
@@ -974,14 +974,17 @@ cms_platform per the schema.`,
       try {
         // The rendered page can differ from what the site serves: a script may
         // swap in a visitor-specific or tracking number (Reimer's rendered header
-        // shows (518) 213-3773, its served header (716) 272-2371). When both give
-        // a number, the served one wins unless the rendered one ranks higher.
+        // shows (518) 213-3773, its served header (716) 272-2371). A rendered
+        // number the served HTML never writes was injected by a script, so the
+        // served number wins. When the served HTML does write it too, the higher
+        // ranked of the two wins, and a tie goes to the served one.
         const rendered = extractPhoneFromHtml(homepageHtml)[0];
         const served = firstPartyStyle ? extractPhoneFromHtml(firstPartyStyle)[0] : undefined;
-        const useServed = !!served && (!rendered || served.confidence >= rendered.confidence);
+        const injected = !!rendered && !!served && !isGroundedPhone(rendered.phone, phoneEvidenceText(firstPartyStyle ?? ''));
+        const useServed = !!served && (!rendered || injected || served.confidence >= rendered.confidence);
         const detPhones = useServed ? [served] : rendered ? [rendered] : [];
         const detFrom = useServed ? 'served' : 'rendered';
-        if (served && rendered && served.digits !== rendered.digits) console.log(`[Firecrawl] phone differs: served ${served.phone}@${served.source} rendered ${rendered.phone}@${rendered.source} -> ${useServed ? 'served' : 'rendered'}`);
+        if (served && rendered && served.digits !== rendered.digits) console.log(`[Firecrawl] phone differs: served ${served.phone}@${served.source} rendered ${rendered.phone}@${rendered.source} -> ${useServed ? 'served' : 'rendered'}${injected ? ' (rendered number is not in the served page)' : ''}`);
         if (detPhones.length > 0) {
           const top = detPhones[0];
           if (!phone || phone.replace(/\D/g, '').slice(-10) !== top.digits) {
@@ -1014,14 +1017,19 @@ cms_platform per the schema.`,
             seenColors.add(c.hex.toLowerCase());
           }
         }
+        for (let i = 0; i < fonts.length; i++) fonts[i] = fontSources[i].family = realFontFamily(fonts[i]);
         const seenFonts = new Set(fonts.map((f) => f.toLowerCase()));
         for (let i = detFonts.length - 1; i >= 0; i--) {
           const f = detFonts[i];
-          if (!seenFonts.has(f.family.toLowerCase())) {
-            fonts.unshift(f.family);
-            fontSources.unshift({ family: f.family, source: f.source, confidence: f.confidence });
-            seenFonts.add(f.family.toLowerCase());
+          const family = realFontFamily(f.family);
+          if (!seenFonts.has(family.toLowerCase())) {
+            fonts.unshift(family);
+            fontSources.unshift({ family, source: f.source, confidence: f.confidence });
+            seenFonts.add(family.toLowerCase());
           }
+        }
+        for (let i = fonts.length - 1; i >= 0; i--) {
+          if (fonts.findIndex((f) => f.toLowerCase() === fonts[i].toLowerCase()) !== i) { fonts.splice(i, 1); fontSources.splice(i, 1); }
         }
         console.log(
           `[Firecrawl] Deterministic extractor merged: ${detColors.length} colors, ${detFonts.length} fonts. Final: ${colors.length} colors, ${fonts.length} fonts.`

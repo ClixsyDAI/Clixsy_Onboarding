@@ -337,6 +337,41 @@ export function extractStreetAddresses(visibleText: string): string[] {
   return out;
 }
 
+const officeZip = (a: string) => a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1];
+const officeWords = (a: string) => a.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+
+/** The word before the state in a line ("... Anderson, IN" gives "anderson"). */
+function officeCity(a: string): string | undefined {
+  const m = a.trim().match(/([A-Za-z]+)\.?,?\s+(?:[A-Z]{2})\.?,?\s*(?:\d{5}(?:-\d{4})?)?\s*$/);
+  return m?.[1].toLowerCase();
+}
+
+/** Two lines are one office when street number and street name agree and the ZIPs agree, or the one without a ZIP names the other's city. */
+function sameOffice(a: string, b: string): boolean {
+  const [na, ...wa] = officeWords(a);
+  const [nb, ...wb] = officeWords(b);
+  if (na !== nb || wa[0] !== wb[0]) return false;
+  const za = officeZip(a);
+  const zb = officeZip(b);
+  if (za && zb) return za === zb;
+  const ca = officeCity(a);
+  const cb = officeCity(b);
+  if (!za && ca && wb.includes(ca)) return true;
+  if (!zb && cb && wa.includes(cb)) return true;
+  return false;
+}
+
+/** The office list with each office once; of two lines for one office, the one with a ZIP is kept, in the first line's place. */
+export function dedupeOfficeAddresses(addresses: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const a of addresses) {
+    const i = out.findIndex((o) => sameOffice(o, a));
+    if (i < 0) out.push(a);
+    else if (!officeZip(out[i]) && officeZip(a)) out[i] = a;
+  }
+  return out;
+}
+
 const GENERATOR_PLATFORMS: Array<[RegExp, string]> = [
   [/wordpress/i, 'WordPress'],
   [/wix\.com/i, 'Wix'],
