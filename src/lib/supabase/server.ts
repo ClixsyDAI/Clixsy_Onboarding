@@ -1,6 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { DRAFT_BASE_KEY } from '@/lib/onboarding/merge-draft';
-import { DatabaseError } from '@/lib/supabase/db-failure';
+import { DatabaseError, isNoRowError } from '@/lib/supabase/db-failure';
 
 // Server-side Supabase client with service role for bypassing RLS
 // ONLY use this on the server side for public token-based access
@@ -106,6 +106,9 @@ export async function getClientById(clientId: string): Promise<Client | null> {
     .eq('id', clientId)
     .single();
 
+  if (error && !isNoRowError(error)) {
+    throw new DatabaseError(`client read failed: ${error.code || 'no code'} ${error.message}`);
+  }
   if (error || !data) {
     return null;
   }
@@ -1596,6 +1599,9 @@ export async function getSiteIntelligenceSnapshots(sessionId: string): Promise<{
     .eq('id', sessionId)
     .single();
 
+  if (error && !isNoRowError(error)) {
+    throw new DatabaseError(`site intelligence snapshot read failed: ${error.code || 'no code'} ${error.message}`);
+  }
   if (error || !data) return null;
 
   // Return snapshots if they exist
@@ -1610,13 +1616,16 @@ export async function getSiteIntelligenceSnapshots(sessionId: string): Promise<{
 
   // If no snapshots but we have a linked record, try to fetch from the record
   if (data.site_intelligence_id) {
-    const { data: si } = await supabase
+    const { data: si, error: siError } = await supabase
       .from('onboarding_site_intelligence')
       .select('prefill_map, question_overrides, branding, insights')
       .eq('id', data.site_intelligence_id)
       .eq('status', 'completed')
       .single();
 
+    if (siError && !isNoRowError(siError)) {
+      throw new DatabaseError(`site intelligence record read failed: ${siError.code || 'no code'} ${siError.message}`);
+    }
     if (si) {
       return {
         prefill_map: si.prefill_map,
@@ -1642,7 +1651,9 @@ export async function getSignedLogoUrl(logoPath: string): Promise<string | null>
 
   if (error) {
     console.error('Error creating signed URL:', error);
-    return null;
+    const status = Number((error as { statusCode?: string | number }).statusCode);
+    if (status === 400 || status === 404 || /not.?found/i.test(error.message)) return null;
+    throw new DatabaseError(`logo signed url failed: ${error.message}`);
   }
 
   return data.signedUrl;

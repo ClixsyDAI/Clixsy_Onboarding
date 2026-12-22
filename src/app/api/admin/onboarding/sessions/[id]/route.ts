@@ -160,26 +160,60 @@ export async function DELETE(
       return databaseUnavailable();
     }
 
-    // Delete the session
+    // The client goes with its last session, never while another session still
+    // belongs to it. Deleting the client first removes this session with it
+    // (sessions.client_id cascades), so a failure at any step leaves this
+    // session in place and a retry finishes the job instead of answering 404
+    // with an orphan client behind.
+    let deleteClientFirst = false;
+    if (clientId) {
+      const { data: siblings, error: siblingsError } = await supabase
+        .from('onboarding_sessions')
+        .select('id')
+        .eq('client_id', clientId)
+        .neq('id', id)
+        .limit(1);
+      if (siblingsError) {
+        console.error('Error checking the client for other sessions:', siblingsError);
+        return databaseUnavailable();
+      }
+      deleteClientFirst = (siblings ?? []).length === 0;
+    }
+
+    let clientBlockedBySession = false;
+    if (deleteClientFirst) {
+      const { error: clientError } = await supabase
+        .from('clients')
+        .delete()
+        .eq('id', clientId);
+
+      if (clientError && clientError.code !== '23503') {
+        console.error('Error deleting client:', clientError, 'client_id:', clientId);
+        return databaseUnavailable();
+      }
+      // A database whose foreign key does not cascade refuses the client while
+      // this session exists: delete the session first, then the client.
+      clientBlockedBySession = Boolean(clientError);
+    }
+
+    // Delete the session (a no-op when the client delete already removed it)
     const { error: sessionError } = await supabase
       .from('onboarding_sessions')
       .delete()
       .eq('id', id);
 
     if (sessionError) {
-      console.error('Error deleting session:', sessionError);
+      console.error('Error deleting session:', sessionError, 'client_id:', clientId);
       return databaseUnavailable();
     }
 
-    // Delete the client (each client has one session in this tool)
-    if (clientId) {
+    if (clientBlockedBySession) {
       const { error: clientError } = await supabase
         .from('clients')
         .delete()
         .eq('id', clientId);
-
       if (clientError) {
-        console.error('Error deleting client:', clientError, 'client_id:', clientId);
+        console.error('Error deleting client after its session:', clientError, 'client_id:', clientId);
         return databaseUnavailable();
       }
     }

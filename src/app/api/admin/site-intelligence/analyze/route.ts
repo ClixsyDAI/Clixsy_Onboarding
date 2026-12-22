@@ -4,7 +4,8 @@ import { isSiteIntelligenceEnabled } from '@/lib/siteIntelligence/config';
 import {
   createSiteIntelligenceRecord,
   runSiteAnalysis,
-  linkSiteIntelligenceToSession,
+  linkSiteIntelligenceToSessionWithRetry,
+  markScanRecordFailed,
   getSiteIntelligence,
   findReusableScan,
   attachPendingScanToSession,
@@ -82,7 +83,12 @@ export async function POST(request: NextRequest) {
     // starting a duplicate. FK only (no snapshots until completion);
     // skips when a still-good completed record is already linked.
     if (sessionId) {
-      await attachPendingScanToSession(sessionId, recordId, priorLinkedId);
+      try {
+        await attachPendingScanToSession(sessionId, recordId, priorLinkedId);
+      } catch (err) {
+        await markScanRecordFailed(recordId);
+        throw err;
+      }
     }
 
     // Use Next.js after() to run analysis after the response is sent
@@ -96,12 +102,12 @@ export async function POST(request: NextRequest) {
         // route's link-only-on-completed guard).
         if (sessionId) {
           try {
-            const record = await getSiteIntelligence(recordId);
+            const record = await getSiteIntelligence(recordId, { failOnError: true });
             if (record && record.status === 'completed') {
-              await linkSiteIntelligenceToSession(sessionId, recordId);
+              await linkSiteIntelligenceToSessionWithRetry(sessionId, recordId);
             }
           } catch (err) {
-            console.error('Failed to auto-link site intelligence to session:', err);
+            console.error(`Failed to auto-link site intelligence record ${recordId} to session ${sessionId}:`, err);
           }
         }
       } catch (err) {

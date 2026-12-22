@@ -56,7 +56,7 @@ function installStub() {
     if (url.host !== "stub.supabase.test") return json({ outward: true });
 
     const name = /\/rest\/v1\/(.+)$/.exec(url.pathname)?.[1] ?? "";
-    if (name.startsWith("rpc/")) return json(null);
+    if (name.startsWith("rpc/")) return json(1);
     const table = (db[name] ??= []);
     const filters: [string, string][] = [];
     for (const [k, v] of url.searchParams) {

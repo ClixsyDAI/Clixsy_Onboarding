@@ -38,10 +38,15 @@ export function isNoRowError(error: { code?: string } | null | undefined): boole
   return error?.code === 'PGRST116';
 }
 
+/** The one 503 response builder: any body shape, always with the retry hint. */
+export function databaseUnavailableWithBody(body: Record<string, unknown>): NextResponse {
+  return NextResponse.json(body, { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } });
+}
+
 /** The one 503 every route answers with when the database cannot be used. */
-export function databaseUnavailable(code: string = DATABASE_UNAVAILABLE_CODE): NextResponse {
-  return NextResponse.json(
-    { error: 'Service temporarily unavailable', code },
-    { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } },
-  );
+export function databaseUnavailable(
+  code: string = DATABASE_UNAVAILABLE_CODE,
+  message: string = 'Service temporarily unavailable',
+): NextResponse {
+  return databaseUnavailableWithBody({ error: message, code });
 }

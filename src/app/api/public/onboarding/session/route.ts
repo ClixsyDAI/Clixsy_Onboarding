@@ -107,7 +107,7 @@ export async function GET(request: NextRequest) {
       | { recordId: string; status: string; error: string | null }
       | null = null;
     if (!siteIntelligence && session.site_intelligence_id) {
-      const linked = await getSiteIntelligence(session.site_intelligence_id);
+      const linked = await getSiteIntelligence(session.site_intelligence_id, { failOnError: true });
       if (linked && linked.status !== 'completed') {
         siteIntelligencePending = {
           recordId: linked.id,
