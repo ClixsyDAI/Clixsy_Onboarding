@@ -15,6 +15,7 @@
 // onboarding_answers exactly as if the client typed it.
 
 import { createServiceRoleClient, upsertAnswer } from '@/lib/supabase/server';
+import { sourcesForSave } from '@/lib/onboarding/answer-sources';
 import { getGbpClient } from './config';
 import type { GbpLocation } from './types';
 
@@ -103,7 +104,7 @@ export async function applyGbpLocationsAction(
 
   const { data: existingRow } = await supabase
     .from('onboarding_answers')
-    .select('answers, completed')
+    .select('answers, completed, answer_sources')
     .eq('session_id', sessionId)
     .eq('step_key', stepKey)
     .maybeSingle();
@@ -141,6 +142,17 @@ export async function applyGbpLocationsAction(
     merged,
     existingRow?.completed ?? false,
     'onboarding_save',
+    // Source mapping: this is an admin action. The locations come from the
+    // Google Business Profile listing and the staff member selected and kept
+    // them without typing, so gbp_locations is staff_accepted_prefill; has_gbp
+    // is set as a consequence of that, so it is staff_accepted_prefill too.
+    // Every other field keeps the source it already had.
+    sourcesForSave(
+      existingRow?.answer_sources,
+      { has_gbp: 'accepted_prefill', gbp_locations: 'accepted_prefill' },
+      merged,
+      true,
+    ),
   );
 
   if (!result) {

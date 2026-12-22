@@ -8,6 +8,7 @@ import {
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
+import { sourcesForSave } from '@/lib/onboarding/answer-sources';
 
 // The nine v2 access_checklist fields (steps-v2.ts STEP 9). These are the
 // ONLY keys a post-submit client update may write; every other key in the
@@ -108,7 +109,7 @@ export async function POST(request: NextRequest) {
     // what this request can change or add.
     const { data: existingRow } = await supabase
       .from('onboarding_answers')
-      .select('answers')
+      .select('answers, answer_sources')
       .eq('session_id', session.id)
       .eq('step_key', 'access_checklist')
       .maybeSingle();
@@ -118,12 +119,18 @@ export async function POST(request: NextRequest) {
       (key) => JSON.stringify(existing[key]) !== JSON.stringify(filtered[key]),
     );
 
+    // Source mapping: every access field this update changed was entered by
+    // the person on the form, so it is client_typed, or staff_typed when an
+    // account manager made the edit (AM bypass). Fields this request left
+    // unchanged keep the source they already had.
+    const typedNow = Object.fromEntries(changedFields.map((key) => [key, 'typed']));
     const saved = await upsertAnswer(
       session.id,
       'access_checklist',
       merged,
       true,
       'onboarding_save',
+      sourcesForSave(existingRow?.answer_sources, typedNow, merged, isAmBypass),
     );
     if (!saved) {
       return NextResponse.json({ error: 'Failed to save access' }, { status: 500 });
@@ -133,15 +140,23 @@ export async function POST(request: NextRequest) {
     // these values when the client resubmits, so carry them into it.
     const { data: draftRow } = await supabase
       .from('onboarding_answer_drafts')
-      .select('answers')
+      .select('answers, answer_sources')
       .eq('session_id', session.id)
       .eq('step_key', 'access_checklist')
       .maybeSingle();
     if (draftRow) {
+      const draftMerged = { ...((draftRow.answers as Record<string, unknown> | null) || {}), ...filtered };
       await upsertDraft(
         session.id,
         'access_checklist',
-        { ...((draftRow.answers as Record<string, unknown> | null) || {}), ...filtered },
+        draftMerged,
+        undefined,
+        sourcesForSave(
+          draftRow.answer_sources,
+          Object.fromEntries(Object.keys(filtered).map((key) => [key, 'typed'])),
+          draftMerged,
+          isAmBypass,
+        ),
       );
     }
 

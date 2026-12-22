@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { generatePin, hashPin } from '@/lib/onboarding/pin';
 import { encryptPinForStorage } from '@/lib/onboarding/pin-envelope-write';
 import { isLikelyUrl } from '@/lib/onboarding/url-shape';
+import { sourcesForSave } from '@/lib/onboarding/answer-sources';
 
 type Vertical = 'law_firm' | 'home_services' | 'other';
 
@@ -422,7 +423,16 @@ export async function POST(request: NextRequest) {
         'primary_contact',
         seedAnswers,
         false,
-        'session_created'
+        'session_created',
+        // Source mapping: these values were entered by staff (or passed along by
+        // staff from the deal) when the session was created, not by the client,
+        // so every seeded field is staff_typed.
+        sourcesForSave(
+          undefined,
+          Object.fromEntries(Object.keys(seedAnswers).map((key) => [key, 'typed'])),
+          seedAnswers,
+          true,
+        ),
       );
       if (!seeded) {
         console.warn(

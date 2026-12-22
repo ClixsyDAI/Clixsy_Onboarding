@@ -241,6 +241,7 @@ export default function Wizard({
   const pendingStepRef = useRef<number | null>(null);
   const pendingSubmitRef = useRef(false);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
+  const [hasExited, setHasExited] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(sessionStatus === 'submitted' && !editMode);
   const [showWelcome, setShowWelcome] = useState(true);
 
@@ -693,6 +694,7 @@ export default function Wizard({
   useEffect(() => {
     setTouchedFields({});
     setAttempted(false);
+    setLastSaved(null);
   }, [currentStepIndex]);
 
   // The client has left a field: mark it used and show its own validation
@@ -717,6 +719,11 @@ export default function Wizard({
         : Object.fromEntries(Object.entries(stepAnswers).filter(([field]) => !suggested.has(field)));
     const savedJson = stableStringify(savedAnswers);
     if (editMode && persistedRef.current[savedKey] === savedJson) {
+      return true;
+    }
+    if (!explicit && Object.keys(savedAnswers).length === 0) {
+      dirtyStepsRef.current.delete(savedKey);
+      pendingSaveRef.current = false;
       return true;
     }
     const typed = typedFieldsRef.current[savedKey];
@@ -882,8 +889,9 @@ export default function Wizard({
 
   // Handle save and exit
   const handleSaveAndExit = async () => {
-    await saveStep(false, true);
-    // Could redirect to a "saved" page or show a message
+    pendingSaveRef.current = false;
+    const saved = await saveStep(completedStepsState.includes(currentStep.key), true);
+    if (saved) setHasExited(true);
   };
 
   // Handle submit
@@ -1105,6 +1113,30 @@ export default function Wizard({
     const companyName = businessName || clientName || '';
     const amName = accountManager?.trim() || '';
     return <ThankYou companyName={companyName} accountManagerName={amName} token={token} isAmBypass={isAmBypass} amToken={amToken} flowVersion={flowVersion} changesReceived={changesReceived} />;
+  }
+
+  if (hasExited) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] px-4">
+        <div className="max-w-md text-center bg-[var(--card)] rounded-xl border border-[var(--border2)] p-8" data-save-exit-screen>
+          <h1 className="text-xl font-bold text-[var(--text)] mb-2">
+            {editMode ? 'Your changes are saved' : 'Your progress is saved'}
+          </h1>
+          <p className="text-[var(--muted)] mb-6">
+            {editMode
+              ? 'They have not been sent yet. Open your link again and press Submit changes when you are ready.'
+              : 'You can close this page. Open your link again whenever you are ready and you will pick up where you left off.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => setHasExited(false)}
+            className="px-6 py-3 bg-[var(--green-fill)] text-[var(--on-green)] rounded-lg font-semibold hover:bg-[var(--green-dim)] transition-all"
+          >
+            Keep working
+          </button>
+        </div>
+      </div>
+    );
   }
 
   // Render "Almost There" review step
@@ -1509,7 +1541,7 @@ export default function Wizard({
                   </svg>
                   Saving...
                 </span>
-              ) : lastSaved ? (
+              ) : lastSaved && !dirtyStepsRef.current.has(currentStep.key) ? (
                 <span className="flex items-center gap-2 text-sm text-[var(--green)]">
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
@@ -1517,6 +1549,16 @@ export default function Wizard({
                   Saved
                 </span>
               ) : null}
+              {!currentStep.isReviewStep && currentStep.key !== 'submit' && (
+                <button
+                  type="button"
+                  onClick={handleSaveAndExit}
+                  disabled={isSaving || transitioning}
+                  className="text-sm font-semibold text-[var(--muted)] underline hover:text-[var(--text)] disabled:opacity-50 whitespace-nowrap"
+                >
+                  Save and exit
+                </button>
+              )}
             </div>
 
             {/* Next/Submit Button. Stage 11 / Fix 1: the disabled
