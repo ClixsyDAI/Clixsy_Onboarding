@@ -155,7 +155,7 @@ export async function POST(request: NextRequest) {
     }
     if (draftRow) {
       const draftMerged = { ...((draftRow.answers as Record<string, unknown> | null) || {}), ...filtered };
-      await upsertDraft(
+      const draftSaved = await upsertDraft(
         session.id,
         'access_checklist',
         draftMerged,
@@ -167,6 +167,9 @@ export async function POST(request: NextRequest) {
           isAmBypass,
         ),
       );
+      if (!draftSaved) {
+        return databaseUnavailable();
+      }
     }
 
     // Version history (migration 013): an access update is a version when it

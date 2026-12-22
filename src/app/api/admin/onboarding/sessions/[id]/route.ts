@@ -179,8 +179,8 @@ export async function DELETE(
         .eq('id', clientId);
 
       if (clientError) {
-        console.error('Error deleting client:', clientError);
-        // Don't fail the request, session is already deleted
+        console.error('Error deleting client:', clientError, 'client_id:', clientId);
+        return databaseUnavailable();
       }
     }
 

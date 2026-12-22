@@ -215,7 +215,7 @@ function preconditionUnavailable(): NextResponse {
         'We could not start your website analysis just now. Please try again in a few minutes.',
       code: PRECONDITION_UNAVAILABLE_CODE,
     },
-    { status: 503 },
+    { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } },
   );
 }
 
@@ -481,7 +481,7 @@ export async function POST(request: NextRequest) {
               'We could not check your analysis limit just now. Please try again in a few minutes.',
             code: UNAVAILABLE_CODE,
           },
-          { status: 503 }
+          { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
         );
       }
     }
@@ -562,7 +562,7 @@ export async function POST(request: NextRequest) {
                 'We could not start the analysis just now. Please try again in a few minutes.',
               code: UNAVAILABLE_CODE,
             },
-            { status: 503 }
+            { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
           );
         }
         throw err;

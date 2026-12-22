@@ -33,10 +33,7 @@ export async function GET(request: NextRequest) {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('Error fetching session: getSessionByToken threw:', message, err instanceof Error ? err.stack : '');
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable', code: 'session_lookup_failed', detail: message },
-        { status: 503 }
-      );
+      return databaseUnavailable('session_lookup_failed');
     }
 
     if (!session) {
@@ -209,17 +206,14 @@ export async function GET(request: NextRequest) {
 
     // Edits a client made after submitting, held until they resubmit
     // (migration 013). Only a submitted session can have any. A read failure
-    // degrades to "no drafts": the wizard then shows the saved answers.
+    // is a 503 (outer catch): "no drafts" would show stale published values
+    // and the next save would replace the stored draft.
     const draftsByStep: Record<string, Record<string, unknown>> = {};
     let draftRows: Awaited<ReturnType<typeof getSessionDrafts>> = [];
     if (session.status === 'submitted') {
-      try {
-        draftRows = await getSessionDrafts(session.id);
-        for (const draft of draftRows) {
-          draftsByStep[draft.step_key] = draft.answers;
-        }
-      } catch (err) {
-        console.error('[session.GET] drafts read failed:', err instanceof Error ? err.message : err);
+      draftRows = await getSessionDrafts(session.id);
+      for (const draft of draftRows) {
+        draftsByStep[draft.step_key] = draft.answers;
       }
     }
 
@@ -313,7 +307,7 @@ export async function GET(request: NextRequest) {
     if (stack) console.error('[session.GET] outer catch | stack:', stack);
     if (isDatabaseFailure(error)) return databaseUnavailable('session_lookup_failed');
     return NextResponse.json(
-      { error: 'Internal server error', code: 'unknown', detail: message },
+      { error: 'Internal server error', code: 'unknown' },
       { status: 500 }
     );
   }

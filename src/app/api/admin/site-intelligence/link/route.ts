@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { linkSiteIntelligenceToSession } from '@/lib/siteIntelligence/analyze';
+import { linkSiteIntelligenceToSession, SiteIntelligenceNotLinkableError } from '@/lib/siteIntelligence/analyze';
 import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 export async function POST(request: NextRequest) {
@@ -19,6 +19,12 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('Error linking site intelligence:', error);
     if (isDatabaseFailure(error)) return databaseUnavailable();
+    if (error instanceof SiteIntelligenceNotLinkableError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.reason === 'not_found' ? 404 : 409 }
+      );
+    }
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Internal server error' },
       { status: 500 }

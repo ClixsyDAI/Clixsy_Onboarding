@@ -78,7 +78,7 @@ export async function findReusableScan(
   opts?: { signal?: AbortSignal },
 ): Promise<{ recordId: string; status: SiteIntelligenceRecord['status'] } | null> {
   if (!linkedRecordId) return null;
-  const existing = await getSiteIntelligence(linkedRecordId, opts);
+  const existing = await getSiteIntelligence(linkedRecordId, { ...opts, failOnError: true });
   if (!existing) return null;
   if (!REUSABLE_STATUSES.has(existing.status)) return null;
   if (canonicalUrl(existing.website_url) !== canonicalUrl(websiteUrl)) return null;
@@ -90,11 +90,14 @@ export async function getSessionScanLink(
   sessionId: string,
 ): Promise<string | null> {
   const supabase = createServiceRoleClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('onboarding_sessions')
     .select('site_intelligence_id')
     .eq('id', sessionId)
     .single();
+  if (error && !isNoRowError(error)) {
+    throw new DatabaseError(`session scan link read failed: ${error.code || 'no code'} ${error.message}`);
+  }
   return data?.site_intelligence_id ?? null;
 }
 
@@ -117,7 +120,7 @@ export async function attachPendingScanToSession(
   priorLinkedId: string | null | undefined,
 ): Promise<void> {
   if (priorLinkedId) {
-    const prior = await getSiteIntelligence(priorLinkedId);
+    const prior = await getSiteIntelligence(priorLinkedId, { failOnError: true });
     if (prior && prior.status === 'completed') return; // preserve good data
   }
   const supabase = createServiceRoleClient();
@@ -406,8 +409,8 @@ export async function runSiteAnalysis(
     // The scanner (Firecrawl) is the only provider that reads the page, so its
     // classified failure is the cause to report when the scan comes back empty.
     let scannerFailure: ScanError | undefined;
-    let pagespeedFailed = false;
-    let pagespeedReason: PageSpeedFailureReason = 'unknown';
+    let pagespeedFailed = !providersUsed.pagespeed;
+    let pagespeedReason: PageSpeedFailureReason = providersUsed.pagespeed ? 'unknown' : 'not_configured';
 
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') {
@@ -593,6 +596,16 @@ export async function getSiteIntelligence(
 // Link site intelligence to session and snapshot
 // =============================================
 
+export class SiteIntelligenceNotLinkableError extends Error {
+  readonly reason: 'not_found' | 'not_completed';
+
+  constructor(reason: 'not_found' | 'not_completed') {
+    super('Site intelligence record not found or not completed');
+    this.name = 'SiteIntelligenceNotLinkableError';
+    this.reason = reason;
+  }
+}
+
 export async function linkSiteIntelligenceToSession(
   sessionId: string,
   siId: string,
@@ -602,9 +615,8 @@ export async function linkSiteIntelligenceToSession(
 
   // Get the intelligence record
   const si = await getSiteIntelligence(siId, { ...opts, failOnError: true });
-  if (!si || si.status !== 'completed') {
-    throw new Error('Site intelligence record not found or not completed');
-  }
+  if (!si) throw new SiteIntelligenceNotLinkableError('not_found');
+  if (si.status !== 'completed') throw new SiteIntelligenceNotLinkableError('not_completed');
 
   // Update session with reference and snapshots. BOTH halves take the signal:
   // this helper is TWO round trips, so bounding only the read would leave the
