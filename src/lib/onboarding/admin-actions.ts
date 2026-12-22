@@ -28,6 +28,7 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { adminUnlockUpdate } from "./pin";
 import { rotatePin } from "./rotate-pin";
 import { signAmBypass } from "./am-bypass";
+import { DATABASE_UNAVAILABLE_MESSAGE, isNoRowError } from "@/lib/supabase/db-failure";
 
 /**
  * Server Actions are publicly-invocable POST endpoints: Next resolves
@@ -69,7 +70,7 @@ export async function regeneratePinAction(
   if (result.kind === "not_found") {
     return { ok: false, error: "Session not found" };
   }
-  return { ok: false, error: result.message };
+  return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
 }
 
 export type UnlockActionResult =
@@ -97,7 +98,10 @@ export async function unlockSessionAction(
     .eq("id", sessionId)
     .single();
 
-  if (existingErr || !existing) {
+  if (existingErr && !isNoRowError(existingErr)) {
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
+  }
+  if (!existing) {
     return { ok: false, error: "Session not found" };
   }
 
@@ -115,10 +119,7 @@ export async function unlockSessionAction(
     .eq("id", sessionId);
 
   if (updateErr) {
-    return {
-      ok: false,
-      error: `Failed to unlock session: ${updateErr.message}`,
-    };
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
   }
 
   return { ok: true };
@@ -147,7 +148,10 @@ export async function getAmBypassLinkAction(
     .eq("id", sessionId)
     .single();
 
-  if (error || !session) {
+  if (error && !isNoRowError(error)) {
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
+  }
+  if (!session) {
     return { ok: false, error: "Session not found" };
   }
 

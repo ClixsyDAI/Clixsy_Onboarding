@@ -16,6 +16,7 @@
 
 import { createServiceRoleClient, upsertAnswer } from '@/lib/supabase/server';
 import { sourcesForSave } from '@/lib/onboarding/answer-sources';
+import { DATABASE_UNAVAILABLE_MESSAGE, isNoRowError } from '@/lib/supabase/db-failure';
 import { getGbpClient } from './config';
 import type { GbpLocation } from './types';
 
@@ -86,7 +87,10 @@ export async function applyGbpLocationsAction(
     .eq('id', sessionId)
     .single();
 
-  if (sessionErr || !session) {
+  if (sessionErr && !isNoRowError(sessionErr)) {
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
+  }
+  if (!session) {
     return { ok: false, error: 'Session not found' };
   }
 
@@ -102,12 +106,15 @@ export async function applyGbpLocationsAction(
   const stepKey =
     (session.flow_version as string | null) === 'v2' ? 'seo_targeting' : 'google_business';
 
-  const { data: existingRow } = await supabase
+  const { data: existingRow, error: existingErr } = await supabase
     .from('onboarding_answers')
     .select('answers, completed, answer_sources')
     .eq('session_id', sessionId)
     .eq('step_key', stepKey)
     .maybeSingle();
+  if (existingErr) {
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
+  }
 
   const existingAnswers = (existingRow?.answers ?? {}) as Record<string, unknown>;
 
@@ -156,7 +163,7 @@ export async function applyGbpLocationsAction(
   );
 
   if (!result) {
-    return { ok: false, error: 'Failed to save GBP locations' };
+    return { ok: false, error: DATABASE_UNAVAILABLE_MESSAGE };
   }
 
   return { ok: true, rowCount: mergedUrls.length, stepKey };

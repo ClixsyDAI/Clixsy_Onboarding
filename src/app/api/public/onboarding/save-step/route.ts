@@ -133,7 +133,10 @@ export async function POST(request: NextRequest) {
     if (completed && stepIndex >= session.current_step) {
       newCurrentStep = stepIndex + 1;
       const newStatus = session.status === 'draft' ? 'in_progress' : session.status;
-      await updateSessionStep(session.id, newCurrentStep, newStatus);
+      const advanced = await updateSessionStep(session.id, newCurrentStep, newStatus);
+      if (!advanced) {
+        return databaseUnavailable();
+      }
     }
 
     // Create audit event — suppressed for AM-bypass saves (#4): the

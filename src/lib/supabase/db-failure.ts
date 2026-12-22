@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 
 export const DATABASE_UNAVAILABLE_CODE = 'database_unavailable';
 export const RETRY_AFTER_SECONDS = 5;
+export const DATABASE_UNAVAILABLE_MESSAGE = 'Service temporarily unavailable. Please try again in a moment.';
 
 export class DatabaseError extends Error {
   constructor(message: string) {
