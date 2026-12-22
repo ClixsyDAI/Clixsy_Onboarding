@@ -242,6 +242,17 @@ const SUMMARY_REJECT_PHRASES = [
   'your cart',
 ];
 
+// Cookie-banner, consent-manager and privacy-notice wording, whatever the site's
+// banner plugin calls its categories. "cookie" alone is not enough to reject (a
+// bakery sells cookies); a cookie plus the browser, device, site or consent
+// vocabulary around it is the banner.
+const CONSENT_BOILERPLATE = [
+  /\bcookies?\b(?=[\s\S]*\b(?:browser|device|website|site|consent|track\w*|polic\w+|preferences?|stor\w+|access\w*|accept|banner|analytics)\b)/i,
+  /\b(?:technical|functional|necessary|statistical|marketing)\s+(?:storage|cookies)\b/i,
+  /\bstrictly necessary\b|\blegitimate purpose\b|\bsubscriber or user\b|\belectronic communications network\b|\bbrowsing behaviou?r\b|\bunique ids?\b|\btracking technolog\w+|\bdo not sell\b/i,
+  /\b(?:GDPR|CCPA|CPRA|ePrivacy)\b|\bprivacy (?:notice|statement|settings|preferences)\b|\bdata protection\b|\bpersonal (?:data|information)\b|\bwithdraw(?:ing)? (?:your )?consent\b/i,
+];
+
 const MIN_SUMMARY_LENGTH = 30;
 const MAX_SUMMARY_LENGTH = 400;
 
@@ -337,6 +348,11 @@ export function passesSummaryHygiene(candidate: string | undefined | null): bool
   for (const phrase of SUMMARY_REJECT_PHRASES) {
     if (lc.includes(phrase)) return false;
   }
+  if (CONSENT_BOILERPLATE.some((re) => re.test(trimmed))) return false;
+
+  // A banner or heading set in capitals is page furniture, not a description.
+  const letters = trimmed.match(/\p{L}/gu) ?? [];
+  if (letters.length >= 10 && letters.filter((c) => c === c.toUpperCase() && c !== c.toLowerCase()).length / letters.length > 0.8) return false;
 
   // Heuristic: a summary that's > 50% conjunction-and-fragment ("Belred
   // focuses on … serving the Pacific Northwest for and and pay all

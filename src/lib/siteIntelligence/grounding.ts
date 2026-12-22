@@ -19,10 +19,29 @@ export function isGroundedText(value: string, corpus: string): boolean {
   return w.every((token) => corpus.includes(token));
 }
 
+const PHONE_SHAPE = /(?<!\d)(?:\+?1[\s.-]*)?\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})(?!\d)/g;
+
+/** The 10-digit phone numbers a page writes, as numbers (separators allowed), including tel: links. Graphics and style data are skipped. */
+export function phoneNumbersIn(text: string): Set<string> {
+  let t = text.replace(/<svg\b[\s\S]*?<\/svg>/gi, ' ').replace(/<style\b[\s\S]*?<\/style>/gi, ' ').replace(/\s(?:d|points|viewbox)\s*=\s*["'][^"']*["']/gi, ' ');
+  try { t = decodeURIComponent(t); } catch { /* keep as is */ }
+  const out = new Set<string>();
+  for (const m of t.matchAll(PHONE_SHAPE)) out.add(`${m[1]}${m[2]}${m[3]}`);
+  return out;
+}
+
+/** What the page shows of its phone numbers: visible text, tel: link targets and structured-data telephone values. Image, script and style URLs are left out. */
+export function phoneEvidenceText(html: string): string {
+  const tel = [...html.matchAll(/href\s*=\s*["']tel:([^"']+)["']/gi)].map((m) => m[1]);
+  const structured = [...html.matchAll(/"telephone"\s*:\s*"([^"]+)"/gi)].map((m) => m[1]);
+  return [visibleHtmlText(html), ...tel, ...structured].join('\n');
+}
+
+/** A phone is kept only when the page writes that number (digits, separators, or a tel: link). Digits scattered across the page do not count. */
 export function isGroundedPhone(value: string, corpus: string): boolean {
   const digits = value.replace(/\D/g, '').slice(-10);
-  if (digits.length < 7) return false;
-  return corpus.replace(/\D/g, '').includes(digits);
+  if (digits.length < 10) return false;
+  return phoneNumbersIn(corpus).has(digits);
 }
 
 export function isGroundedEmail(value: string, corpus: string): boolean {
@@ -30,11 +49,68 @@ export function isGroundedEmail(value: string, corpus: string): boolean {
   return v.length > 0 && corpus.includes(v);
 }
 
-/** The street line (text before the first comma) must be on the page. */
-export function isGroundedAddress(value: string, corpus: string): boolean {
-  const street = value.split(',')[0] ?? '';
-  const tokens = street.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  return tokens.length > 0 && tokens.every((t) => corpus.includes(t));
+const PARAGRAPH_BREAK = 'zzparagraphzz';
+
+function addressTokens(s: string): string[] {
+  return s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+/**
+ * The text addresses are looked for in, as space-joined lower-case words. A blank line
+ * in the markdown, and the gap between separate sources, end an address, so words
+ * from two places on the page are never one run.
+ */
+export function addressSearchText(parts: Array<{ text: string; markdown?: boolean }>): string {
+  return parts
+    .map((p) => addressTokens(p.markdown ? p.text.replace(/\n\s*\n/g, ` ${PARAGRAPH_BREAK} `) : p.text).join(' '))
+    .join(` ${PARAGRAPH_BREAK} `);
+}
+
+/** Each postal address in the page's JSON-LD, one address per PostalAddress object, as "street, city, state zip". */
+export function structuredAddresses(html: string): string[] {
+  const out: string[] = [];
+  const visit = (node: unknown) => {
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (!node || typeof node !== 'object') return;
+    const o = node as Record<string, unknown>;
+    if (typeof o.streetAddress === 'string') {
+      const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+      const line = [str(o.streetAddress), str(o.addressLocality), `${str(o.addressRegion)} ${str(o.postalCode)}`.trim()].filter(Boolean).join(', ');
+      if (line) out.push(line);
+    }
+    Object.values(o).forEach(visit);
+  };
+  for (const m of html.matchAll(/<script\b[^>]*ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { visit(JSON.parse(decodeEntities(m[1]))); } catch { /* not valid JSON */ }
+  }
+  return out;
+}
+
+/** A full street address: a street number, a street, a city, and a ZIP or a state. */
+function addressHasShape(tokens: string[]): boolean {
+  if (!/^\d/.test(tokens[0] ?? '')) return false;
+  return tokens.length >= (/^\d{5}$/.test(tokens[tokens.length - 1] ?? '') ? 5 : 4);
+}
+
+/**
+ * An address survives only as ONE address the page writes: its words appear next to
+ * each other, in order, in the page text or in a single structured-data address. An
+ * address stitched from parts of different ones is dropped. When the words differ
+ * only in how they are written (a missing suite, "Street" for "St"), the page's own
+ * address with the same number and ZIP and no other words is returned instead.
+ */
+export function groundAddress(value: string, searchText: string, pageAddresses: string[]): string | undefined {
+  const line = value.replace(/\s+/g, ' ').trim();
+  const tokens = addressTokens(line);
+  if (!addressHasShape(tokens)) return undefined;
+  if (` ${searchText} `.includes(` ${tokens.join(' ')} `)) return line;
+  const zip = tokens.slice(1).find((t) => /^\d{5}$/.test(t));
+  if (!zip) return undefined;
+  const upToZip = tokens.slice(0, tokens.indexOf(zip, 1));
+  return pageAddresses.find((a) => {
+    const t = addressTokens(a);
+    return t[0] === tokens[0] && t.includes(zip) && upToZip.every((w) => t.includes(w));
+  });
 }
 
 /** A colour is kept only when the page's HTML or CSS writes it: as hex (3 or 6 digits) or as rgb(). */
@@ -48,6 +124,30 @@ export function isGroundedColor(value: string, corpus: string): boolean {
   if (hexForms.some((h) => new RegExp(`${h}(?![0-9a-f])`).test(corpus))) return true;
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
   return new RegExp(`rgba?\\(\\s*${r}\\s*[, ]\\s*${g}\\s*[, ]\\s*${b}\\s*[,/) ]`).test(corpus);
+}
+
+const normFont = (s: string) => s.toLowerCase().replace(/["']/g, '').replace(/[+\s]+/g, ' ').trim();
+
+/**
+ * A font is kept only when the page's HTML or CSS declares it: in a font-family
+ * value, a font custom property, or a Google or Bunny Fonts link. Words that merely
+ * appear in the page's text do not make a font name.
+ */
+export function isDeclaredFont(value: string, html: string): boolean {
+  const want = normFont(value);
+  if (!want) return false;
+  const declared = new Set<string>();
+  const addList = (list: string) => { for (const t of list.split(',')) declared.add(normFont(t.replace(/!important/gi, ''))); };
+  for (const m of html.matchAll(/font-family\s*:\s*([^;}\n]+)/gi)) addList(m[1]);
+  for (const m of html.matchAll(/--[\w-]*font[\w-]*\s*:\s*([^;}\n]+)/gi)) addList(m[1]);
+  for (const m of html.matchAll(/(?:fonts\.googleapis\.com|fonts\.bunny\.net)\/[^"'\s>]*/gi)) {
+    for (const f of m[0].matchAll(/[?&]family=([^&"'\s]+)/g)) {
+      for (const part of f[1].split('|')) {
+        try { declared.add(normFont(decodeURIComponent(part.split(':')[0]))); } catch { /* skip */ }
+      }
+    }
+  }
+  return declared.has(want);
 }
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', copy: '©', reg: '®' };
@@ -117,24 +217,31 @@ export const SUMMARY_PAIR_SHARE = 0.5;
 export const SUMMARY_MIN_WORDS = 3;
 
 /**
- * A summary is kept only when the page's visible text backs it: at least 70% of
- * its content words (4+ letters, stop words and plural "s" ignored) appear on the
- * page, and at least half of its neighbouring content-word pairs appear next to
- * each other there. Words scattered across a page fail the pair test.
+ * A summary is kept only when one stretch of the page's visible text backs the whole
+ * of it: within a stretch of 3 times its length plus 12 content words (4+ letters,
+ * stop words and plural "s" ignored), at least 70% of its content words appear and at
+ * least half of its neighbouring content-word pairs appear next to each other. Words
+ * or phrases gathered from different places on the page do not add up to a summary.
  */
 export function isGroundedSummary(summary: string, visibleText: string): boolean {
   const mine = contentWords(summary);
   if (new Set(mine).size < SUMMARY_MIN_WORDS) return false;
-  const page = contentWords(visibleText);
-  const pageWords = new Set(page);
-  const wordShare = mine.filter((w) => pageWords.has(w)).length / mine.length;
-  if (wordShare < SUMMARY_WORD_SHARE) return false;
-  const pagePairs = new Set<string>();
-  for (let i = 0; i + 1 < page.length; i++) pagePairs.add(`${page[i]} ${page[i + 1]}`);
   const myPairs: string[] = [];
   for (let i = 0; i + 1 < mine.length; i++) myPairs.push(`${mine[i]} ${mine[i + 1]}`);
   if (myPairs.length === 0) return false;
-  return myPairs.filter((p) => pagePairs.has(p)).length / myPairs.length >= SUMMARY_PAIR_SHARE;
+  const mySet = new Set(mine);
+  const page = contentWords(visibleText);
+  const size = mine.length * 3 + 12;
+  for (let i = 0; i < page.length; i++) {
+    if (!mySet.has(page[i])) continue;
+    const window = page.slice(i, i + size);
+    const inWindow = new Set(window);
+    if (mine.filter((w) => inWindow.has(w)).length / mine.length < SUMMARY_WORD_SHARE) continue;
+    const pairs = new Set<string>();
+    for (let j = 0; j + 1 < window.length; j++) pairs.add(`${window[j]} ${window[j + 1]}`);
+    if (myPairs.filter((p) => pairs.has(p)).length / myPairs.length >= SUMMARY_PAIR_SHARE) return true;
+  }
+  return false;
 }
 
 const ENGLISH_WORDS = new Set(['the', 'and', 'for', 'you', 'your', 'our', 'with', 'this', 'that', 'are', 'was', 'not', 'from', 'have', 'will', 'can', 'who', 'all', 'about', 'when', 'what', 'they', 'their', 'has', 'any', 'but', 'its', 'use', 'may', 'avoid']);
@@ -183,6 +290,30 @@ export function pageHasBodyBeyond(summary: string, visibleText: string): boolean
 
 const US_STATES = 'AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY';
 
+const NOT_A_STREET_NUMBER_AFTER = new Set([
+  'suite', 'ste', 'unit', 'apt', 'apartment', 'floor', 'fl', 'room', 'rm', 'bldg', 'building', 'no',
+  'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw', 'north', 'south', 'east', 'west',
+  'highway', 'hwy', 'route', 'rte', 'rt', 'road', 'rd', 'cr', 'sr', 'us', 'fm', 'state', 'county', 'interstate',
+]);
+
+/**
+ * A match can begin with stray numbers from the text before the address ("5000 at No.
+ * 1,459 Offices Melbourne 927 E New Haven Ave ..."). The address starts at its own
+ * number: the last number that can start the whole address. A number after "Suite",
+ * a direction or "Highway" belongs to the street, not to a new address.
+ */
+function withoutLeadingNoise(line: string, anchored: RegExp): string {
+  let best = line;
+  for (const m of line.matchAll(/(?<![\w#-])\d{1,5}(?:-\d{1,5})?\s+(?:\d+(?:st|nd|rd|th)|[A-Za-z])/g)) {
+    if (!m.index) continue;
+    const prev = line.slice(0, m.index).trim().split(' ').pop()?.toLowerCase().replace(/[.,]/g, '') ?? '';
+    if (NOT_A_STREET_NUMBER_AFTER.has(prev)) continue;
+    const candidate = line.slice(m.index);
+    if (anchored.test(candidate)) best = candidate;
+  }
+  return best;
+}
+
 /**
  * Street addresses the page writes out in full (number, street, city, state, ZIP).
  * Read from the page text, so each one is on the page by construction. One entry
@@ -193,10 +324,11 @@ export function extractStreetAddresses(visibleText: string): string[] {
     `(?<![\\w-])(?!\\d{3}-\\d{4}(?!\\d))\\d{1,5}(?:-\\d{1,5})?\\s+(?:\\d+(?:st|nd|rd|th)|[A-Za-z][A-Za-z.'-]*)(?:(?!##| - )[A-Za-z0-9 .,'#&-]){2,70}?,?\\s+(?:${US_STATES}|New York)\\.?,?\\s+\\d{5}(?:-\\d{4})?(?!\\d)`,
     'g',
   );
+  const anchored = new RegExp(`^${re.source}$`);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const m of visibleText.replace(/\s+/g, ' ').matchAll(re)) {
-    const line = m[0].trim();
+    const line = withoutLeadingNoise(m[0].trim(), anchored);
     const key = `${line.match(/^\d+/)?.[0]}|${line.match(/(\d{5})(?:-\d{4})?$/)?.[1]}`;
     if (seen.has(key)) continue;
     seen.add(key);
