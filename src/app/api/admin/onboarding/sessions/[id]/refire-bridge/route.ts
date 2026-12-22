@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient, type OnboardingSession } from '@/lib/supabase/server';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
 import { fireDashboardClientBridge } from '@/lib/onboarding/dashboard-bridge';
 import { exportSubmissionToSheet } from '@/lib/onboarding/sheet-export';
@@ -67,10 +68,8 @@ export async function POST(
       .maybeSingle();
 
     if (error) {
-      return NextResponse.json(
-        { error: 'Lookup failed', detail: error.message },
-        { status: 500 }
-      );
+      console.error('[refire-bridge] session lookup failed:', error.message);
+      return databaseUnavailable();
     }
     if (!session) {
       return NextResponse.json({ error: 'Session not found', id }, { status: 404 });
@@ -81,10 +80,8 @@ export async function POST(
       .eq('id', session.client_id)
       .maybeSingle<{ workbook_id: string | null }>();
     if (ownerError) {
-      return NextResponse.json(
-        { error: 'Lookup failed', detail: ownerError.message },
-        { status: 500 }
-      );
+      console.error('[refire-bridge] client lookup failed:', ownerError.message);
+      return databaseUnavailable();
     }
     if (isTestWorkbookId(owner?.workbook_id)) {
       return NextResponse.json({ error: 'test_session', id }, { status: 409 });
@@ -142,6 +139,7 @@ export async function POST(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[refire-bridge] unexpected failure:', message);
+    if (isDatabaseFailure(err)) return databaseUnavailable();
     return NextResponse.json({ error: 'Refire failed', detail: message }, { status: 500 });
   }
 }

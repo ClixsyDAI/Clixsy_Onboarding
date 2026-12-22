@@ -427,7 +427,7 @@ async function main() {
       assert(failing.status === 200, "an empty resubmission (no drafts) is still a submission");
       db.onboarding_answer_drafts.push({ session_id: SESSION_ID, step_key: "goals_strategy", answers: { success_definition: "X" } });
       const copyFail = await quiet(() => resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN })));
-      assert(copyFail.status === 500 && db.onboarding_answer_drafts.length === 1, "a failed copy is a 500 and the drafts are kept for a retry");
+      assert(copyFail.status === 503 && db.onboarding_answer_drafts.length === 1, "a failed copy is a 503 and the drafts are kept for a retry");
     }
 
     section("6. a changed business name or website is logged for review; the roster is not touched.");

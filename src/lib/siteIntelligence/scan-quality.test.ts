@@ -268,7 +268,7 @@ async function main() {
 
       // The whole scan: PageSpeed down, the rest fine -> the record says so.
       dns.lookup = (async () => ({ address: '203.0.113.9', family: 4 })) as unknown as typeof dns.lookup;
-      const saved: { completed: { status?: string; metrics?: { pagespeed_unavailable?: boolean }; error?: string } | null } = { completed: null };
+      const saved: { completed: { status?: string; metrics?: { pagespeed_unavailable?: boolean; pagespeed_unavailable_reason?: string }; error?: string } | null } = { completed: null };
       globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
         const url = String(input);
         const j = (s: number, b: unknown) => new Response(JSON.stringify(b), { status: s, headers: { 'Content-Type': 'application/json' } });
@@ -290,6 +290,7 @@ async function main() {
       const completed = saved.completed;
       assert(completed?.status === 'completed', 'the scan still completes without PageSpeed');
       assert(completed?.metrics?.pagespeed_unavailable === true, 'the record carries pagespeed_unavailable');
+      assert(completed?.metrics?.pagespeed_unavailable_reason === 'api_error', 'the record carries the real cause (a Google HTTP 500 is an api_error)');
       assert(String(completed?.error).includes('pagespeed'), 'the failure is still logged on the record');
       delete process.env.PAGESPEED_API_KEY;
     }

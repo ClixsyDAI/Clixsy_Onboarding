@@ -6,6 +6,7 @@ import { getSiteIntelligenceSnapshots } from '@/lib/supabase/server';
 import { getSiteIntelligence } from '@/lib/siteIntelligence/analyze';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { capUserAgent, hashRequestIp } from '@/lib/onboarding/open-event-ip';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -85,7 +86,7 @@ export async function GET(request: NextRequest) {
     const isAmBypass = access.isAmBypass;
 
     // Get all answers for this session
-    const answers = await getSessionAnswers(session.id);
+    const answers = await getSessionAnswers(session.id, { failOnError: true });
 
     // Get signed logo URL if exists
     let logoUrl = session.logo_url;
@@ -296,6 +297,7 @@ export async function GET(request: NextRequest) {
     const stack = error instanceof Error ? error.stack : undefined;
     console.error('[session.GET] outer catch | message:', message);
     if (stack) console.error('[session.GET] outer catch | stack:', stack);
+    if (isDatabaseFailure(error)) return databaseUnavailable('session_lookup_failed');
     return NextResponse.json(
       { error: 'Internal server error', code: 'unknown', detail: message },
       { status: 500 }

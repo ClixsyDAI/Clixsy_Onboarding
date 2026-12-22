@@ -7,6 +7,7 @@ import { generatePin, hashPin } from '@/lib/onboarding/pin';
 import { encryptPinForStorage } from '@/lib/onboarding/pin-envelope-write';
 import { isLikelyUrl } from '@/lib/onboarding/url-shape';
 import { sourcesForSave } from '@/lib/onboarding/answer-sources';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 type Vertical = 'law_firm' | 'home_services' | 'other';
 
@@ -102,10 +103,7 @@ export async function POST(request: NextRequest) {
 
       if (agencyError) {
         console.error('Agency creation error:', agencyError);
-        return NextResponse.json(
-          { error: 'Failed to create agency: ' + agencyError.message },
-          { status: 500 }
-        );
+        return databaseUnavailable();
       }
     }
 
@@ -173,10 +171,7 @@ export async function POST(request: NextRequest) {
 
       if (clientLookupError) {
         console.error('Client lookup error:', clientLookupError);
-        return NextResponse.json(
-          { error: 'Failed to look up client: ' + clientLookupError.message },
-          { status: 500 }
-        );
+        return databaseUnavailable();
       }
       if (existingClient) {
         clientId = existingClient.id;
@@ -229,17 +224,11 @@ export async function POST(request: NextRequest) {
               'Client creation error (unique violation, row not found on re-read):',
               clientError
             );
-            return NextResponse.json(
-              { error: 'Failed to create client: ' + clientError.message },
-              { status: 500 }
-            );
+            return databaseUnavailable();
           }
         } else {
           console.error('Client creation error:', clientError);
-          return NextResponse.json(
-            { error: 'Failed to create client: ' + clientError.message },
-            { status: 500 }
-          );
+          return databaseUnavailable();
         }
       }
     }
@@ -260,10 +249,7 @@ export async function POST(request: NextRequest) {
 
       if (sessionLookupError) {
         console.error('Session lookup error:', sessionLookupError);
-        return NextResponse.json(
-          { error: 'Failed to look up session: ' + sessionLookupError.message },
-          { status: 500 }
-        );
+        return databaseUnavailable();
       }
       if (existingSession) {
         return NextResponse.json(
@@ -310,10 +296,7 @@ export async function POST(request: NextRequest) {
 
     if (sessionError) {
       console.error('Session creation error:', sessionError);
-      return NextResponse.json(
-        { error: 'Failed to create session: ' + sessionError.message },
-        { status: 500 }
-      );
+      return databaseUnavailable();
     }
 
     // --- Durable record of a failed PIN encryption -----------------
@@ -457,6 +440,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error creating session:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

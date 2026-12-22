@@ -9,6 +9,7 @@ import {
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
 import { recordOnboardingVersion } from '@/lib/onboarding/record-version';
 import { sourcesForSave } from '@/lib/onboarding/answer-sources';
+import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 // The nine v2 access_checklist fields (steps-v2.ts STEP 9). These are the
 // ONLY keys a post-submit client update may write; every other key in the
@@ -107,12 +108,16 @@ export async function POST(request: NextRequest) {
     // field the client's view didn't send (e.g. has_youtube when the channel
     // question was hidden) would be wiped. The allowlist above still bounds
     // what this request can change or add.
-    const { data: existingRow } = await supabase
+    const { data: existingRow, error: existingErr } = await supabase
       .from('onboarding_answers')
       .select('answers, answer_sources')
       .eq('session_id', session.id)
       .eq('step_key', 'access_checklist')
       .maybeSingle();
+    if (existingErr) {
+      console.error('Error reading access answers:', existingErr);
+      return databaseUnavailable();
+    }
     const existing = (existingRow?.answers as Record<string, unknown> | null) || {};
     const merged = { ...existing, ...filtered };
     const changedFields = Object.keys(filtered).filter(
@@ -133,17 +138,21 @@ export async function POST(request: NextRequest) {
       sourcesForSave(existingRow?.answer_sources, typedNow, merged, isAmBypass),
     );
     if (!saved) {
-      return NextResponse.json({ error: 'Failed to save access' }, { status: 500 });
+      return databaseUnavailable();
     }
 
     // An unsent edit of this step (edit-after-submit draft) would overwrite
     // these values when the client resubmits, so carry them into it.
-    const { data: draftRow } = await supabase
+    const { data: draftRow, error: draftErr } = await supabase
       .from('onboarding_answer_drafts')
       .select('answers, answer_sources')
       .eq('session_id', session.id)
       .eq('step_key', 'access_checklist')
       .maybeSingle();
+    if (draftErr) {
+      console.error('Error reading access draft:', draftErr);
+      return databaseUnavailable();
+    }
     if (draftRow) {
       const draftMerged = { ...((draftRow.answers as Record<string, unknown> | null) || {}), ...filtered };
       await upsertDraft(
@@ -190,6 +199,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ success: true, savedAt: new Date().toISOString() });
   } catch (error) {
     console.error('Error updating access:', error);
+    if (isDatabaseFailure(error)) return databaseUnavailable();
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

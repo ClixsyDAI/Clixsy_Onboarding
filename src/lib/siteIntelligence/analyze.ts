@@ -1,3 +1,6 @@
+import { DatabaseError, isNoRowError } from '@/lib/supabase/db-failure';
+import { pageSpeedFailureReason } from './providers/pagespeed';
+import type { PageSpeedFailureReason } from './pagespeed-message';
 import {
   createServiceRoleClient,
   logSupabaseFailure,
@@ -259,7 +262,7 @@ export async function createSiteIntelligenceRecord(websiteUrl: string): Promise<
     .single();
 
   if (error || !data) {
-    throw new Error(`Failed to create site intelligence record: ${error?.message}`);
+    throw new DatabaseError(`Failed to create site intelligence record: ${error?.message}`);
   }
 
   return data.id;
@@ -404,6 +407,7 @@ export async function runSiteAnalysis(
     // classified failure is the cause to report when the scan comes back empty.
     let scannerFailure: ScanError | undefined;
     let pagespeedFailed = false;
+    let pagespeedReason: PageSpeedFailureReason = 'unknown';
 
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') {
@@ -411,7 +415,10 @@ export async function runSiteAnalysis(
       } else {
         errors.push(`${providers[i].name}: ${result.reason}`);
         console.error(`Provider ${providers[i].name} failed:`, result.reason);
-        if (providers[i].name === 'pagespeed') pagespeedFailed = true;
+        if (providers[i].name === 'pagespeed') {
+          pagespeedFailed = true;
+          pagespeedReason = pageSpeedFailureReason(result.reason);
+        }
         if (providers[i].name === 'firecrawl') scannerFailure = toScanError(result.reason, normalised.host);
       }
     });
@@ -422,7 +429,7 @@ export async function runSiteAnalysis(
 
     // Merge results
     const merged = mergeProviderResults(successfulResults);
-    if (pagespeedFailed) merged.metrics = { ...merged.metrics, pagespeed_unavailable: true };
+    if (pagespeedFailed) merged.metrics = { ...merged.metrics, pagespeed_unavailable: true, pagespeed_unavailable_reason: pagespeedReason };
 
     // Bug #1 fix: a "completed" analysis must contain ACTUAL business
     // signals. The old test (successfulResults.length > 0) treated any
@@ -562,7 +569,7 @@ export async function runSiteAnalysis(
 
 export async function getSiteIntelligence(
   recordId: string,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; failOnError?: boolean },
 ): Promise<SiteIntelligenceRecord | null> {
   const supabase = createServiceRoleClient();
 
@@ -575,6 +582,9 @@ export async function getSiteIntelligence(
   if (opts?.signal) query = query.abortSignal(opts.signal);
   const { data, error } = await query.single();
 
+  if (error && opts?.failOnError && !isNoRowError(error)) {
+    throw new DatabaseError(`site intelligence read failed: ${error.code || 'no code'} ${error.message}`);
+  }
   if (error || !data) return null;
   return data as SiteIntelligenceRecord;
 }
@@ -591,7 +601,7 @@ export async function linkSiteIntelligenceToSession(
   const supabase = createServiceRoleClient();
 
   // Get the intelligence record
-  const si = await getSiteIntelligence(siId, opts);
+  const si = await getSiteIntelligence(siId, { ...opts, failOnError: true });
   if (!si || si.status !== 'completed') {
     throw new Error('Site intelligence record not found or not completed');
   }
@@ -613,6 +623,6 @@ export async function linkSiteIntelligenceToSession(
   const { error } = await update;
 
   if (error) {
-    throw new Error(`Failed to link site intelligence: ${error.message}`);
+    throw new DatabaseError(`Failed to link site intelligence: ${error.message}`);
   }
 }

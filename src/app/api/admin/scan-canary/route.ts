@@ -7,6 +7,7 @@ import {
   runSiteAnalysis,
 } from "@/lib/siteIntelligence/analyze";
 import { runScanCanary } from "@/lib/siteIntelligence/scan-canary";
+import { databaseUnavailable } from "@/lib/supabase/db-failure";
 
 export const maxDuration = 120;
 export const dynamic = "force-dynamic";
@@ -27,5 +28,9 @@ export async function POST(request: NextRequest) {
       if (error) throw new Error(error.message);
     },
   });
+  if (verdict.failure === "create_failed") {
+    console.error("[scan-canary] could not create the canary record:", verdict.cause);
+    return databaseUnavailable();
+  }
   return NextResponse.json(verdict);
 }

@@ -352,8 +352,8 @@ async function main() {
     {
       installStub({ sessionError: { status: 500, body: JSON.stringify({ message: "boom", code: "XX000" }) } });
       const { result, lines } = await withCapture(() => callPost({ sessionId: SESSION_ID, actingUserEmail: ACTOR }));
-      assert(result.status === 500 && result.json.reason === "session_read_failed",
-        "a row READ failure is 500, never 404 and never a state");
+      assert(result.status === 503 && result.json.reason === "session_read_failed",
+        "a row READ failure is 503, never 404 and never a state");
       assert(lines.some((l) => l.includes("[pin-reveal][READ-FAILURE]")),
         "and it emits a greppable READ-FAILURE line");
     }
@@ -384,7 +384,7 @@ async function main() {
     for (const [label, auditResponse] of auditFaults) {
       installStub({ sessionRow: goodRow, auditResponse });
       const { result, lines } = await withCapture(() => callPost({ sessionId: SESSION_ID, actingUserEmail: ACTOR }));
-      assert(result.status === 500, `audit failure via ${label} -> 500`);
+      assert(result.status === 503, `audit failure via ${label} -> 503`);
       assert(result.json.reason === "audit_write_failed", `${label} names the audit as the cause`);
       assert(!("pin" in result.json), `${label} returns NO pin field at all`);
       const tagged = lines.filter((l) => l.includes("[pin-reveal][AUDIT-FAILURE]"));
@@ -648,8 +648,8 @@ async function main() {
       const childLines = (got.lines ?? []) as string[];
       assert(got.threw === false,
         "a cold start with no Supabase config does NOT throw out of the handler");
-      assert(got.status === 500 && childJson.reason === "supabase_client_unavailable",
-        "missing Supabase config is a NAMED 500, not a bare unhandled rejection");
+      assert(got.status === 503 && childJson.reason === "supabase_client_unavailable",
+        "missing Supabase config is a NAMED 503, not a bare unhandled rejection");
       assert(childJson.state === undefined, "and carries no state");
       assert(!("pin" in childJson), "and no pin");
       assert(childLines.some((l) => l.includes("[pin-reveal][CLIENT-UNAVAILABLE]")),
@@ -688,8 +688,8 @@ async function main() {
       );
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
       clearInterval(keepAlive);
-      assert(result.status === 504 && result.json.reason === "session_read_timeout",
-        "a session read that never settles is a bounded 504, not a platform hang");
+      assert(result.status === 503 && result.json.reason === "session_read_timeout",
+        "a session read that never settles is a bounded 503, not a platform hang");
       assert(!("pin" in result.json), "and returns no pin");
       assert(lines.some((l) => l.includes("[pin-reveal][READ-TIMEOUT]")),
         "and emits a greppable READ-TIMEOUT line");

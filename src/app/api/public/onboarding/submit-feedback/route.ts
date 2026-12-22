@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
 import { getSessionByToken } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
+import { databaseUnavailable } from '@/lib/supabase/db-failure';
 
 /**
  * POST /api/public/onboarding/submit-feedback
@@ -73,7 +74,7 @@ export async function POST(request: NextRequest) {
 
   if (updateErr) {
     console.error('submit-feedback: update failed', updateErr);
-    return NextResponse.json({ error: 'Internal error' }, { status: 500 });
+    return databaseUnavailable();
   }
 
   return NextResponse.json({ success: true });

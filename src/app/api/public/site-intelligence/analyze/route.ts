@@ -58,6 +58,7 @@ import {
   UPSTREAM_READ_TIMEOUT_MS_FAIL_CLOSED,
 } from '@/lib/supabase/server';
 import { resolveSessionAccess } from '@/lib/onboarding/session-guard';
+import { isDatabaseFailure, RETRY_AFTER_SECONDS } from '@/lib/supabase/db-failure';
 import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligence/normalise-url';
 
 // Same Vercel platform max as the admin route — see the comment in
@@ -780,7 +781,9 @@ export async function POST(request: NextRequest) {
         // rather than only in the log: whether a retry is free.
         slotSpent: rateLimitSlotSpent,
       },
-      { status: 500 }
+      isDatabaseFailure(error)
+        ? { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } }
+        : { status: 500 }
     );
   }
 }
