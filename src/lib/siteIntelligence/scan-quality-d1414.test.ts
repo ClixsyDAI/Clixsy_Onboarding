@@ -19,8 +19,10 @@ import { FirecrawlProvider } from './providers/firecrawl';
 import { groundAddress, addressSearchText, structuredAddresses, extractStreetAddresses, isDeclaredFont, isGroundedPhone, isGroundedSummary, phoneEvidenceText, visibleHtmlText } from './grounding';
 import { passesSummaryHygiene } from './extraction-sanitisers';
 import { isNonPublicAddress, readCapped, setHostResolver } from './first-party-style';
+import { dedupeOfficeAddresses } from './grounding';
+import { realFontFamily } from './branding-extractor';
 
-console.log('[[SUITE-CONTRACT]] sections=8');
+console.log('[[SUITE-CONTRACT]] sections=11');
 
 const origLog = console.log;
 function assert(cond: boolean, label: string) {
@@ -366,12 +368,83 @@ async function main() {
       const same = await scan(home, rendered, { business_name: 'Reimer', phone: '(518) 213-3773' }, 'Reimer', { markdown, rawHtml: rendered });
       assert(same.insights?.contact_public?.phone === '(518) 213-3773', `with nothing served to compare, the rendered header number is kept (got ${same.insights?.contact_public?.phone})`);
     }
+
+    // =========================================================
+    out('--- 9. phone: an injected number loses to the served one; otherwise the higher rank wins (Door Works, Ponderosa, Reimer shapes) ---');
+    {
+      const filler = `<p>${'We repair and install doors and heaters for homeowners. '.repeat(70)}</p>`;
+      const page = (parts: { header?: string; body?: string; footer?: string }) =>
+        `<!doctype html><html><head><title>Garage doors</title></head><body>${parts.header ? `<header>${parts.header}</header>` : ''}<main><h1>Garage doors</h1>${filler}${parts.body ?? ''}</main>${parts.footer ? `<footer>${parts.footer}</footer>` : ''}</body></html>`;
+      const phoneFor = async (home: string, renderedHtml: string, servedHtml: string, modelPhone: string) => {
+        const r = await scan(home, renderedHtml, { business_name: 'Garage Doors', phone: modelPhone }, 'Garage doors', {
+          markdown: '# Garage doors\n\nWe repair and install garage doors for homeowners across the region.\n', rawHtml: renderedHtml, served: { [home]: servedHtml },
+        });
+        return r.insights?.contact_public?.phone;
+      };
+      const tel = (n: string, label: string) => `<a href="tel:${n.replace(/\D/g, '')}">${label}</a>`;
+
+      const doorRendered = page({ header: tel('5514446167', '(551) 444-6167') });
+      const doorServed = page({ body: tel('5512396721', 'Call (551) 239-6721') });
+      assert(await phoneFor('https://doorworks.com', doorRendered, doorServed, '(551) 444-6167') === '(551) 239-6721', 'Door Works: a header number the served page never writes loses to the number the served page has only in a tel: link');
+
+      const ponderosaRendered = page({ header: tel('3607681528', '(360) 768-1528') });
+      const ponderosaServed = page({ footer: 'Call us at (971) 403-0466' });
+      assert(await phoneFor('https://ponderosagaragedoors.com', ponderosaRendered, ponderosaServed, '(360) 768-1528') === '(971) 403-0466', 'Ponderosa: a header number the served page never writes loses to the number in the served footer');
+
+      const reimerRendered = page({ header: tel('5182133773', '(518) 213-3773') });
+      const reimerServed = page({ header: tel('7162722371', '(716) 272-2371') });
+      assert(await phoneFor('https://reimerhvac.com', reimerRendered, reimerServed, '(518) 213-3773') === '(716) 272-2371', 'Reimer: the swapped header number loses to the served header number');
+
+      const higherRendered = page({ header: tel('5854662180', '(585) 466-2180') });
+      const lowerServed = page({ body: tel('7162722371', 'Call (716) 272-2371'), footer: 'Rochester office (585) 466-2180' });
+      assert(await phoneFor('https://example-hvac.com', higherRendered, lowerServed, '(585) 466-2180') === '(585) 466-2180', 'a rendered number the served page also writes keeps its higher rank over a lower ranked served number');
+
+      const lowerRendered = page({ footer: 'Rochester office (585) 466-2180' });
+      const higherServed = page({ header: tel('7162722371', '(716) 272-2371'), footer: 'Rochester office (585) 466-2180' });
+      assert(await phoneFor('https://example-hvac.com', lowerRendered, higherServed, '(585) 466-2180') === '(716) 272-2371', 'a served number that ranks higher beats a lower ranked rendered number the served page also writes');
+
+      const tieRendered = page({ header: tel('5854662180', '(585) 466-2180') });
+      const tieServed = page({ header: tel('7162722371', '(716) 272-2371'), footer: 'Rochester office (585) 466-2180' });
+      assert(await phoneFor('https://example-hvac.com', tieRendered, tieServed, '(585) 466-2180') === '(716) 272-2371', 'at equal rank the served number wins');
+    }
+
+    // =========================================================
+    out('--- 10. addresses: one line per office, the one with a ZIP kept (vaughanandvaughan.com) ---');
+    {
+      const withZip = ['9595 Whitley Dr Suite 203, Indianapolis, IN 46240', '4019 Columbus Ave Suite C, Anderson, IN 46013', '14300 Clay Terrace Blvd, Suite 269, Carmel, IN 46032', '201 Main St #104, Lafayette, IN 47901'];
+      const noZip = ['9595 Whitley Dr Suite 203, Indianapolis, IN', '4019 Columbus Ave Suite C, Anderson, IN', '14300 Clay Terrace Blvd Suite 269, Carmel, IN'];
+      const html = `<!doctype html><html><head><title>Vaughan &amp; Vaughan</title></head><body><h1>Vaughan &amp; Vaughan</h1><p>An Indiana personal injury law firm fighting for the injured since 1913.</p>${withZip.map((a) => `<p>${a}</p>`).join('')}</body></html>`;
+      const r = await scan('https://vaughanandvaughan.com', html, { business_name: 'Vaughan & Vaughan', office_addresses: [...noZip, '201 Main St #104, Lafayette, IN 47901'] }, 'Vaughan & Vaughan');
+      const listed = r.insights?.contact_public?.addresses ?? [];
+      assert(dedupeOfficeAddresses(listed).length === listed.length, `no office is listed twice (got ${listed.join(' ; ')})`);
+      assert(listed.length === 4 && listed.every((a) => /\d{5}$/.test(a)), `the four offices are each listed once, with their ZIP (got ${listed.join(' ; ')})`);
+
+      assert(dedupeOfficeAddresses(['9595 Whitley Dr Suite 203, Indianapolis, IN', '9595 Whitley Dr Suite 203, Indianapolis, IN 46240']).join('|') === '9595 Whitley Dr Suite 203, Indianapolis, IN 46240', 'the line with a ZIP replaces the one without, in the first line\'s place');
+      assert(dedupeOfficeAddresses(['9595 Whitley Dr Suite 203, Indianapolis, IN 46240', '9595 Whitley Dr Suite 203, Indianapolis, IN']).length === 1, 'the line with a ZIP is kept when it comes first');
+      assert(dedupeOfficeAddresses(['100 Main St, Springfield, IL 62701', '100 Main St, Peoria, IL 61602']).length === 2, 'the same street number in two cities is two offices');
+      assert(dedupeOfficeAddresses(['100 Main St, Springfield, IL 62701', '100 Oak Ave, Springfield, IL 62701']).length === 2, 'two streets with one number in one city are two offices');
+      assert(dedupeOfficeAddresses(['14300 Clay Terrace Blvd Suite 269, Carmel, IN', '14300 Clay Terrace Blvd, Suite 269, Carmel, IN 46032']).length === 1, 'a comma before the suite does not make a second office');
+      assert(dedupeOfficeAddresses(['701 Howe Ave, Suite A-1, Sacramento, CA, 95825', '1100 Melody Ln, Suite 208, Roseville, CA, 95678-5203']).length === 2, 'offices written with a comma before the ZIP stay separate');
+    }
+
+    // =========================================================
+    out('--- 11. fonts: next/font fallback faces are the real family, once (sargonlawgroup.com) ---');
+    {
+      assert(realFontFamily('DM Sans Fallback') === 'DM Sans' && realFontFamily('Yeseva One Fallback') === 'Yeseva One', 'a next/font fallback face names the font it stands in for');
+      assert(realFontFamily('__DM_Sans_Fallback_3b8f2a') === 'DM Sans' && realFontFamily('__Yeseva_One_a1b2c3d4') === 'Yeseva One', 'a hashed next/font family name is read back to the real family');
+      assert(realFontFamily('Open Sans') === 'Open Sans' && realFontFamily('Fallback') === 'Fallback', 'other names are left alone');
+      const html = '<!doctype html><html><head><title>Sargon Law Group</title><style>@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial\');size-adjust:103.41%}@font-face{font-family:\'Yeseva One Fallback\';src:local(\'Georgia\');size-adjust:100.07%}body{font-family:\'DM Sans Fallback\',sans-serif}h1{font-family:\'Yeseva One Fallback\',serif}</style></head><body><h1>Sargon Law Group</h1><p>Sargon Law Group helps injured people in Southern California recover.</p></body></html>';
+      const r = await scan('https://sargonlawgroup.com', html, { business_name: 'Sargon Law Group', fonts: ['DM Sans', 'DM Sans Fallback'] }, 'Sargon Law Group');
+      const fonts = r.branding?.fonts ?? [];
+      assert(!fonts.some((f) => /fallback/i.test(f)), `no fallback face is listed as a font (got ${fonts.join(' | ')})`);
+      assert(fonts.includes('DM Sans') && fonts.includes('Yeseva One') && new Set(fonts).size === fonts.length, `the real families are listed once each (got ${fonts.join(' | ')})`);
+    }
   } finally {
     console.log = origLog;
     setHostResolver();
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=8');
+  console.log('[[SUITE-END]] sections=11');
   process.exit(process.exitCode ?? 0);
 }
 
