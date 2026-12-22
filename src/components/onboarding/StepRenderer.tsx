@@ -976,6 +976,7 @@ export default function StepRenderer({ step, values, errors, onChange, onFieldBl
                     field={field}
                     override={override}
                     value={values[field.name]}
+                    suggested={!!suggestedFields?.has(field.name)}
                     error={errors[field.name]}
                     onChange={onChange}
                     onDismiss={() => setDismissedOverrides(prev => new Set(prev).add(field.name))}
@@ -1057,6 +1058,7 @@ function ConfirmationField({
   field,
   override,
   value,
+  suggested,
   error,
   onChange,
   onDismiss,
@@ -1065,6 +1067,7 @@ function ConfirmationField({
   field: OnboardingField;
   override: QuestionOverride;
   value: unknown;
+  suggested: boolean;
   error?: string;
   onChange: (name: string, value: unknown) => void;
   onDismiss: () => void;
@@ -1088,6 +1091,10 @@ function ConfirmationField({
         {override.label_override}
         {field.required && <span className="text-[var(--red)] ml-1">*</span>}
       </label>
+
+      {suggested && hasValue && (
+        <p className="-mt-2 mb-3 text-xs text-[var(--muted)]" data-suggestion={field.name}>Suggested from your website</p>
+      )}
 
       {confirmed === null && hasValue && (
         <>
