@@ -64,6 +64,7 @@ import { INVALID_ADDRESS_MESSAGE, normaliseScanUrl } from '@/lib/siteIntelligenc
 // Same Vercel platform max as the admin route — see the comment in
 // src/app/api/admin/site-intelligence/analyze/route.ts for the
 // historical-runtime rationale.
+export const runtime = 'nodejs';
 export const maxDuration = 300;
 
 const RATE_LIMIT_PER_HOUR = 5;
