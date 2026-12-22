@@ -972,9 +972,16 @@ cms_platform per the schema.`,
       // the LLM phone if it disagrees — the precedence rules give us a
       // stronger signal than the LLM's prose-level guess.
       try {
-        let detPhones = extractPhoneFromHtml(homepageHtml);
-        let detFrom = 'rendered';
-        if (detPhones.length === 0 && firstPartyStyle) { detPhones = extractPhoneFromHtml(firstPartyStyle); detFrom = 'served'; }
+        // The rendered page can differ from what the site serves: a script may
+        // swap in a visitor-specific or tracking number (Reimer's rendered header
+        // shows (518) 213-3773, its served header (716) 272-2371). When both give
+        // a number, the served one wins unless the rendered one ranks higher.
+        const rendered = extractPhoneFromHtml(homepageHtml)[0];
+        const served = firstPartyStyle ? extractPhoneFromHtml(firstPartyStyle)[0] : undefined;
+        const useServed = !!served && (!rendered || served.confidence >= rendered.confidence);
+        const detPhones = useServed ? [served] : rendered ? [rendered] : [];
+        const detFrom = useServed ? 'served' : 'rendered';
+        if (served && rendered && served.digits !== rendered.digits) console.log(`[Firecrawl] phone differs: served ${served.phone}@${served.source} rendered ${rendered.phone}@${rendered.source} -> ${useServed ? 'served' : 'rendered'}`);
         if (detPhones.length > 0) {
           const top = detPhones[0];
           if (!phone || phone.replace(/\D/g, '').slice(-10) !== top.digits) {
