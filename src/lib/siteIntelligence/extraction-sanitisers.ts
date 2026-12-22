@@ -253,6 +253,38 @@ const CONSENT_BOILERPLATE = [
   /\b(?:GDPR|CCPA|CPRA|ePrivacy)\b|\bprivacy (?:notice|statement|settings|preferences)\b|\bdata protection\b|\bpersonal (?:data|information)\b|\bwithdraw(?:ing)? (?:your )?consent\b/i,
 ];
 
+// Button and link labels a consent manager or dialog prints. A run of these, with or
+// without spaces between them, is page furniture whatever the site's banner plugin is.
+const UI_LABEL_WORDS = new Set([
+  'accept', 'deny', 'reject', 'decline', 'save', 'view', 'preferences', 'preference', 'manage', 'close',
+  'allow', 'settings', 'customize', 'customise', 'consent', 'agree', 'dismiss', 'cancel', 'opt', 'cookies',
+]);
+const SENTENCE_WORDS = new Set([
+  'the', 'a', 'an', 'and', 'of', 'in', 'for', 'to', 'with', 'is', 'are', 'we', 'our', 'your', 'on', 'by', 'at',
+  'from', 'that', 'who', 'you', 'their', 'as', 'or', 'it', 'has', 'have', 'serving', 'serves',
+]);
+
+/**
+ * True when the text is a run of UI labels rather than a sentence: words glued
+ * together without a space ("DenyView", "preferencesSave"), mostly button vocabulary
+ * ("Accept all Reject all Customize"), or no sentence words at all.
+ */
+export function looksLikeUiChrome(text: string): boolean {
+  let glued = 0;
+  for (const word of text.match(/\p{L}+/gu) ?? []) {
+    const parts = word.split(/(?<=\p{Ll})(?=\p{Lu})/u);
+    if (parts.length < 2) continue;
+    glued++;
+    if (parts.some((part) => UI_LABEL_WORDS.has(part.toLowerCase()))) return true;
+  }
+  if (glued >= 2) return true;
+  const words = text.toLowerCase().match(/\p{L}+/gu) ?? [];
+  if (words.length === 0) return true;
+  if (words.filter((w) => UI_LABEL_WORDS.has(w)).length / words.length >= 0.3) return true;
+  if (words.filter((w) => SENTENCE_WORDS.has(w)).length < 1) return true;
+  return false;
+}
+
 const MIN_SUMMARY_LENGTH = 30;
 const MAX_SUMMARY_LENGTH = 400;
 
@@ -349,6 +381,7 @@ export function passesSummaryHygiene(candidate: string | undefined | null): bool
     if (lc.includes(phrase)) return false;
   }
   if (CONSENT_BOILERPLATE.some((re) => re.test(trimmed))) return false;
+  if (looksLikeUiChrome(trimmed)) return false;
 
   // A banner or heading set in capitals is page furniture, not a description.
   const letters = trimmed.match(/\p{L}/gu) ?? [];

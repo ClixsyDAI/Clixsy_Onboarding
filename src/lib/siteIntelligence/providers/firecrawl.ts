@@ -375,6 +375,19 @@ function parseMarkdownForInsights(
   return { services, locations, phone, email, address, businessSummary };
 }
 
+/** The site's own description of itself: scrape metadata first, then the page's meta and og:description tags. */
+function siteDescriptions(html: string, fromMetadata: readonly string[]): string[] {
+  const found = [...fromMetadata];
+  try {
+    const root = parseHtml(html);
+    for (const sel of ['meta[name="description"]', 'meta[property="og:description"]']) {
+      const content = root.querySelector(sel)?.getAttribute('content');
+      if (content) found.push(content);
+    }
+  } catch { /* unparseable HTML: metadata alone */ }
+  return found;
+}
+
 // =============================================
 // Main provider
 // =============================================
@@ -429,6 +442,7 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
     let homepageHtml = '';
     let pageTitle = '';
     let metaText = '';
+    const metaDescriptions: string[] = [];
     let homepageJson: Record<string, unknown> | undefined;
     try {
       // One combined call: markdown, rawHtml, links, screenshot and the JSON
@@ -465,6 +479,9 @@ export class FirecrawlProvider implements SiteIntelligenceProvider {
 
         const metadata = d.metadata as Record<string, unknown> | undefined;
         if (metadata) {
+          for (const key of ['description', 'ogDescription']) {
+            for (const v of [metadata[key]].flat()) if (typeof v === 'string') metaDescriptions.push(v);
+          }
           metaText = Object.values(metadata)
             .flatMap((v) => (Array.isArray(v) ? v : [v]))
             .filter((v): v is string => typeof v === 'string')
@@ -795,6 +812,14 @@ cms_platform per the schema.`,
       console.warn('[Firecrawl] json extraction handling failed:', err);
     }
 
+    // No usable summary from the extraction: the site's own description (meta or
+    // og:description) comes before any paragraph lifted from the page body.
+    if (!businessSummary && pageHasBodyBeyond('', visibleMarkdownText(homepageMarkdown))) {
+      for (const raw of siteDescriptions(homepageHtml, metaDescriptions)) {
+        const described = cleanProseForDisplay(raw);
+        if (passesSummaryHygiene(described)) { businessSummary = described; break; }
+      }
+    }
     // Step 4: If the JSON extraction didn't give us services/locations, scrape priority pages and parse markdown
     await mapDone;
     if (services.length === 0 || locations.length === 0) {

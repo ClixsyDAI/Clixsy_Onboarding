@@ -75,7 +75,27 @@ async function main() {
       assert(passesSummaryHygiene('We bake fresh chocolate chip cookies every morning for the neighborhood and ship them across the state.'), 'a business that sells cookies is not refused');
       assert(passesSummaryHygiene('Demas Law Group represents people injured in car, truck and motorcycle accidents in Sacramento and the surrounding area.'), 'a firm describing itself passes');
 
+      const glued = 'AcceptDenyView preferencesSave preferences View preferences';
+      const labelRuns = [
+        glued,
+        'Accept all Reject all Customize',
+        'Allow all cookiesDeny',
+        'Manage consent Preferences Save',
+        'Accept Decline Settings Close',
+        'Opt out Manage preferences Save and close',
+        'Allow all Deny all Cookie settings',
+      ];
+      for (const t of labelRuns) assert(!passesSummaryHygiene(t), `consent-manager label run refused as a summary: "${t}"`);
+      assert(!passesSummaryHygiene('Sacramento Personal Injury Lawyers Car Accident Attorneys'), 'a keyword run with no sentence words is not a summary');
+      assert(passesSummaryHygiene('Injured in Sacramento? Contact our personal injury lawyers at Demas Law Group for personalized legal support and maximum compensation. Free consultation.'), 'a law firm description passes');
+      assert(passesSummaryHygiene('Reimer Heating, Cooling, Plumbing and Electrical has served homeowners across Western New York for more than 80 years, with same-day repairs and honest pricing.'), 'an HVAC company description passes');
+      assert(passesSummaryHygiene('We manage your claim from the first call, so you can save your energy for recovery and view every update online.'), 'prose that happens to use button words passes');
+
       const html = fixture('injury-attorneys.com');
+      const withDialog = html.replace(/(<body[^>]*>)/, `$1<div class="consent"><p>${glued}</p></div>`);
+      const metaDescription = 'Injured in Sacramento? Contact our personal injury lawyers at Demas Law Group for personalized legal support and maximum compensation. Free consultation.';
+      const rd = await scan('https://www.injury-attorneys.com', withDialog, { business_name: 'Demas Law Group, P.C.', business_summary: glued }, 'Sacramento Personal Injury Lawyers | Demas Law Group, P.C.');
+      assert(rd.insights?.business_summary === metaDescription, `a consent dialog's labels are never the summary; the site's own description is (got ${JSON.stringify(rd.insights?.business_summary)})`);
       assert(visibleHtmlText(html).includes('technical storage or access is strictly necessary'), 'the real page carries the cookie-manager text');
       const r = await scan('https://www.injury-attorneys.com', html, {
         business_name: 'Demas Law Group, P.C.',
@@ -137,15 +157,20 @@ async function main() {
     out('--- 3. phone and font: only what the site writes or declares (reimerhvac.com) ---');
     {
       const html = fixture('reimerhvac.com.page');
-      assert(!/518\D{0,3}213\D{0,3}3773/.test(html), 'the real page does not carry (518) 213-3773');
+      const notOnPage = '(518) 555-0142';
+      assert(!/518\D{0,3}555\D{0,3}0142/.test(html), 'the homepage fixture does not carry the synthetic number (the live site shows (518) 213-3773 only on /maintenance/)');
       const r = await scan('https://reimerhvac.com', html, {
         business_name: 'Reimer',
-        phone: '(518) 213-3773',
+        phone: notOnPage,
         fonts: ['Aktiv Grotesk', 'Montserrat Grotesk Roboto', 'Neue Aktiv', 'Roboto'],
       }, 'HVAC, Plumbing, Drain & Electrical Services in Buffalo, NY | Reimer');
       const phone = r.insights?.contact_public?.phone;
-      assert(phone !== '(518) 213-3773', `the phone that is not on the site is gone (got ${phone})`);
+      assert(phone !== notOnPage, `a phone that is not on the scanned page is dropped (got ${phone})`);
       assert(!phone || isGroundedPhone(phone, html), `any phone kept is one the page writes (got ${phone})`);
+      const noPhones = html.replace(/\+?1?[-.\s]?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g, '').replace(/tel:[^"]*/g, '#');
+      assert(!/\d{3}\D{0,3}\d{3}\D{0,3}\d{4}/.test(visibleHtmlText(noPhones)) && !/tel:/.test(noPhones), 'the copy of the homepage with every phone number removed carries none');
+      const bare = await scan('https://reimerhvac.com', noPhones, { business_name: 'Reimer', phone: notOnPage }, 'HVAC, Plumbing, Drain & Electrical Services in Buffalo, NY | Reimer');
+      assert(bare.insights?.contact_public?.phone === undefined, `a model phone on a page that writes no phone is dropped, not shown (got ${bare.insights?.contact_public?.phone})`);
       const fonts = r.branding?.fonts ?? [];
       assert(!fonts.some((f) => /Roboto|Montserrat|Neue Aktiv/.test(f)), `no font the CSS does not declare (got ${fonts.join(' | ')})`);
       assert(fonts.includes('Aktiv Grotesk'), `a declared font is kept (got ${fonts.join(' | ')})`);
