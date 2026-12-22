@@ -144,6 +144,27 @@ export async function POST(request: NextRequest) {
       stepConflicts.forEach((c) => conflicts.push({ ...c, path: `${d.step_key}.${c.field}` }));
     });
 
+    // Order: write the review alerts, copy every draft into the answers, clear
+    // the drafts, then record the version. The alerts come first because a
+    // retry after the answers are copied has no changes or conflicts left to
+    // compare, so they could not be written again. Each copy is an idempotent
+    // upsert of the same merge, so a failure at any step answers 503 and the
+    // client's retry re-reads the still-present drafts and converges. The
+    // version is written last, once the drafts are gone, so none exists for a
+    // half-done run; if it cannot be written the answer is a 503 and the retry
+    // writes it.
+    const changes = diffAnswers(before, after);
+    const identityChanges = changes.filter(
+      (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
+    );
+    if (identityChanges.length > 0 && !(await logIdentityChange(session, lastVersion + 1, identityChanges))) {
+      return databaseUnavailable();
+    }
+
+    if (conflicts.length > 0 && !(await logFieldConflicts(session, lastVersion + 1, conflicts))) {
+      return databaseUnavailable();
+    }
+
     for (const draft of drafts) {
       const mergedAnswers = merges.get(draft.step_key)!;
       const saved = await upsertAnswer(
@@ -163,26 +184,6 @@ export async function POST(request: NextRequest) {
         return databaseUnavailable();
       }
     }
-    // Order: copy every draft into the answers, write the review alerts, clear
-    // the drafts, then record the version. Each copy is an idempotent upsert of
-    // the same merge, so a failure at any step answers 503 and the client's
-    // retry re-reads the still-present drafts and converges. The alerts come
-    // before the drafts are cleared because a retry after that point has no
-    // changes left to compare, so they could not be written again. The version
-    // is written last, once the drafts are gone, so none exists for a half-done
-    // run; if it cannot be written the answer is a 503 and the retry writes it.
-    const changes = diffAnswers(before, after);
-    const identityChanges = changes.filter(
-      (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
-    );
-    if (identityChanges.length > 0) {
-      await logIdentityChange(session, lastVersion + 1, identityChanges);
-    }
-
-    if (conflicts.length > 0) {
-      await logFieldConflicts(session, lastVersion + 1, conflicts);
-    }
-
     const draftsCleared = await deleteDrafts(
       session.id,
       drafts.map((d) => d.step_key),
@@ -258,14 +259,15 @@ async function getLastSubmissionSnapshot(sessionId: string): Promise<{ snapshot:
 }
 
 // One admin_activity_log row so an account manager can review the change.
-// Written like the Workbook's own machine paths (no actor). The answers are
-// already saved, so a failure never fails the resubmission, but it is retried
-// once and then logged at error level rather than dropped.
+// Written like the Workbook's own machine paths (no actor). It is retried once;
+// if it still cannot be written it is logged at error level and reported as
+// false, and the route answers 503 BEFORE clearing the drafts, so the client's
+// retry rewrites the alert instead of losing it.
 async function writeReviewRow(
   session: { id: string; client_id: string },
   action: string,
   buildDetail: (workbookId: string | null) => Record<string, unknown>,
-): Promise<void> {
+): Promise<boolean> {
   let lastMessage = '';
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
@@ -290,7 +292,7 @@ async function writeReviewRow(
         detail: buildDetail(workbookId),
       });
       if (error) throw new Error(error.message);
-      return;
+      return true;
     } catch (err) {
       lastMessage = err instanceof Error ? err.message : String(err);
     }
@@ -298,14 +300,15 @@ async function writeReviewRow(
   console.error(
     `[onboarding-resubmit][WRITE-FAILURE] admin_activity_log action=${action} session_id=${session.id} message=${lastMessage}`,
   );
+  return false;
 }
 
 async function logIdentityChange(
   session: { id: string; client_id: string },
   version: number | null,
   identityChanges: { path: string; before: unknown; after: unknown }[],
-): Promise<void> {
-  await writeReviewRow(session, 'onboarding.resubmit_identity_change', (workbookId) => ({
+): Promise<boolean> {
+  return writeReviewRow(session, 'onboarding.resubmit_identity_change', (workbookId) => ({
     actor: 'onboarding_resubmit',
     session_id: session.id,
     version,
@@ -326,8 +329,8 @@ async function logFieldConflicts(
   session: { id: string; client_id: string },
   version: number | null,
   conflicts: { path: string; base: unknown; staff: unknown; client: unknown }[],
-): Promise<void> {
-  await writeReviewRow(session, 'onboarding.resubmit_field_conflict', (workbookId) => ({
+): Promise<boolean> {
+  return writeReviewRow(session, 'onboarding.resubmit_field_conflict', (workbookId) => ({
     actor: 'onboarding_resubmit',
     session_id: session.id,
     version,

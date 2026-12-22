@@ -128,7 +128,7 @@ export async function POST(
         ? { ok: true }
         : o.status === 'skipped'
           ? { ok: false, skipped: true, reason: o.reason }
-          : { ok: false, cause: o.cause, error: o.error };
+          : { ok: false, cause: o.cause, error: o.cause === 'database' ? 'database_unavailable' : 'upstream_failed' };
     const refired = {
       dashboardBridge: describe(halves.dashboardBridge),
       sheetExport: describe(halves.sheetExport),
@@ -137,6 +137,9 @@ export async function POST(
       'Both side effects are idempotent on workbook_id, so re-running is safe. ' +
       'An ok:false half can be re-fired on its own by calling this route again.';
 
+    for (const [half, o] of Object.entries(halves)) {
+      if (o.status === 'failed') console.error(`[refire-bridge] ${half} failed (${o.cause}) session=${id}: ${o.error}`);
+    }
     const all = Object.values(halves);
     if (all.some((o) => o.status === 'failed' && o.cause === 'database')) {
       return databaseUnavailableWithBody({
