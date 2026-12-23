@@ -20,7 +20,7 @@ import { groundAddress, addressSearchText, structuredAddresses, extractStreetAdd
 import { passesSummaryHygiene } from './extraction-sanitisers';
 import { isNonPublicAddress, readCapped, setHostResolver } from './first-party-style';
 import { dedupeOfficeAddresses } from './grounding';
-import { isShadowedFallback, realFontFamily } from './branding-extractor';
+import { fallbackFaceFamily, realFontFamily } from './branding-extractor';
 
 console.log('[[SUITE-CONTRACT]] sections=12');
 
@@ -457,6 +457,38 @@ async function main() {
         '9595 Whitley Dr Suite 203, Indianapolis, IN 46240', '201 Main St #104, Lafayette, IN 47901', '4019 Columbus Ave Suite C, Anderson, IN 46013', '125 E Charles St Suite 116, Muncie, IN 47305', '14300 Clay Terrace Blvd, Suite 269, Carmel, IN 46032', '20 NW 3rd St, Suite 960, Evansville, IN 47708', '515 N Washington St, Kokomo, IN 46901'];
       const vOut = dedupeOfficeAddresses(vaughan);
       assert(vOut.length === 7 && vOut.every((a) => /\d{5}$/.test(a)), `the seven Vaughan offices come out as seven, each with a ZIP (got ${vOut.length})`);
+
+      assert(same('2575 Broadway St, Cheektowaga, NY 14227', '2575 Broadway, Cheektowaga, NY, 14227'), 'Reimer: Broadway St and Broadway in one ZIP are one office');
+      assert(same('73 State Street Rochester, NY 14614', '73 State Street, Rochester, NY 14614'), 'a street named State, written with no comma before the city, is one office');
+      assert(dedupeOfficeAddresses(['2575 Broadway, Cheektowaga, NY, 14227', '2575 Broadway St, Cheektowaga, NY 14227']).length === 1, 'Reimer: the same, in the other order');
+      assert(same('100 Broadway, New York, NY', '100 Broadway St, New York, NY 10001'), 'a line without a suffix and one with it, one without a ZIP, in one city is one office');
+      assert(separate('100 Broadway, Springfield, IL 62701', '100 Broadway St, Springfield, IL 62702'), 'a line with no suffix and one with it in different ZIPs are two offices');
+      assert(separate('100 Broadway, Springfield, IL', '100 Broadway St, Peoria, IL 61602'), 'a line with no suffix and one with it in different cities are two offices');
+      assert(same('100 Main Way, Springfield, IL 62701', '100 Main, Springfield, IL 62701') && same('100 Main Way, Springfield, IL 62701', '100 Main Wy, Springfield, IL 62701'), 'Way, Wy and no suffix are one street');
+      assert(same('100 2nd St, Springfield, IL 62701', '100 Second Street, Springfield, IL 62701') && same('100 1st Ave, Springfield, IL 62701', '100 First Avenue, Springfield, IL 62701'), '2nd and Second, 1st and First are one street');
+      assert(separate('100 21st St, Springfield, IL 62701', '100 1st St, Springfield, IL 62701'), '21st and 1st are two streets');
+      assert(same('176 US-206, Hillsborough, NJ 08844', '176 US Highway 206, Hillsborough, NJ 08844'), 'US-206 and US Highway 206 are one street');
+      assert(same('100 US Highway 31 N, Greenwood, IN 46142', '100 US-31 N, Greenwood, IN 46142'), 'US Highway 31 N and US-31 N are one street');
+      assert(same('100 N Central Expy, Dallas, TX 75201', '100 N Central Expressway, Dallas, TX 75201'), 'Expy and Expressway are one street');
+      assert(same('100 Mt Pleasant Rd, Springfield, IL 62701', '100 Mount Pleasant Road, Springfield, IL 62701'), 'Mt and Mount are one word');
+      assert(same('100 Main St, Mt Vernon, OH', '100 Main St, Mount Vernon, OH 43050'), 'Mt Vernon and Mount Vernon are one city');
+      assert(separate('100 Main St N, Springfield, IL 62701', '100 Main St S, Springfield, IL 62701'), 'Main St N and Main St S are two offices');
+      assert(separate('100 US Highway 31 N, Greenwood, IN 46142', '100 US Highway 31 S, Greenwood, IN 46142'), 'US Highway 31 N and S are two offices');
+      assert(separate('200 Park Ave, New York, NY 10166', '200 Park Ave S, New York, NY 10166'), 'a line with a trailing directional and one without are two offices');
+      assert(separate('100 Main St, Springfield, IL 62701', '100 Main St Ext, Springfield, IL 62701'), 'Main St and Main St Ext are two offices');
+      assert(separate('100 Main St, Springfield, IL 62701', '100 Main Ave, Springfield, IL 62701') && separate('100 Main Way, Springfield, IL 62701', '100 Main Ave, Springfield, IL 62701'), 'two different suffixes are two offices');
+      assert(separate('100 St Louis Ave, Springfield, IL 62701', '100 St Paul Ave, Springfield, IL 62701') && separate('100 N St Louis, Springfield, IL 62701', '100 N St Paul, Springfield, IL 62701'), 'St Louis and St Paul are two streets');
+      assert(separate('100 Main St, Springfield, IL 62701', '100 Main St, Springfield, IL 62702'), 'one street and city in two ZIPs is two offices');
+      assert(same('100 Main St, Springfield, IL 62701-1234', '100 Main St, Springfield, IL 62701'), 'a ZIP+4 and its plain ZIP are one ZIP');
+      assert(separate('100 Main St, Springfield, IL 62701-1234', '100 Main St, Springfield, IL 62701-5678') === false, 'two ZIP+4 in one ZIP are one office');
+      assert(dedupeOfficeAddresses(['100 Main St, Springfield, IL', '100 Main Street, Springfield, IL']).join('|') === '100 Main St, Springfield, IL', 'of two lines without a ZIP the first is kept');
+      assert(same('100 Broadway #5, New York, NY 10001', '100 Broadway, New York, NY 10001'), 'a # unit on a street with no suffix is the same office');
+      assert(same('100 Broadway#5, New York, NY 10001', '100 Broadway Suite 5, New York, NY 10001'), 'a glued #5 is a unit');
+      assert(same('100 Main St, Building B, Springfield, IL', '100 Main St, Springfield, IL 62701'), 'a unit line between street and city does not hide the city');
+      assert(same('100A Main St, Springfield, IL 62701', '100A Main Street, Springfield, IL'), 'a street number with a letter is read as one number');
+      assert(separate('100A Main St, Springfield, IL 62701', '100B Main St, Springfield, IL 62701') && separate('100A Main St, Springfield, IL 62701', '100 Main St, Springfield, IL 62701'), 'a letter after the street number is part of the number');
+      assert(separate('100 Main St Springfield', '100 Main St Peoria'), 'two lines whose cities cannot be read are two offices');
+      assert(separate('100, Springfield, IL 62701', '100 Suite 5, Springfield, IL 62701'), 'lines with no street name are never merged');
     }
 
     // =========================================================
@@ -465,14 +497,21 @@ async function main() {
       assert(realFontFamily('__DM_Sans_3b8f2a') === 'DM Sans' && realFontFamily('__Yeseva_One_a1b2c3d4') === 'Yeseva One', 'a hashed next/font family name is read back to the real family');
       assert(realFontFamily('__DM_Sans_Fallback_3b8f2a') === 'DM Sans Fallback', 'a hashed fallback face is read back to its own name');
       assert(realFontFamily('Open Sans') === 'Open Sans' && realFontFamily('Fallback') === 'Fallback' && realFontFamily('Font Fallback') === 'Font Fallback', 'other names are left alone');
-      assert(isShadowedFallback('DM Sans Fallback', ['DM Sans', 'DM Sans Fallback']) && isShadowedFallback('dm sans fallback', ['DM Sans']), 'a fallback face is dropped when its real family is listed');
-      assert(!isShadowedFallback('Font Fallback', ['Font Fallback']) && !isShadowedFallback('Libre Fallback', ['Libre Fallback', 'Libre Baskerville']), 'a fallback face is kept when its real family is not listed');
-      assert(!isShadowedFallback('Open Sans', ['Open Sans', 'Open']) && !isShadowedFallback('Cabin Sketch', ['Cabin', 'Cabin Sketch']) && !isShadowedFallback('Alegreya SC', ['Alegreya', 'Alegreya SC']), 'a name that does not end in Fallback is never dropped');
-      const html = '<!doctype html><html><head><title>Sargon Law Group</title><style>@font-face{font-family:\'DM Sans\';src:url(/dm.woff2)}@font-face{font-family:\'Yeseva One\';src:url(/yeseva.woff2)}@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial\');size-adjust:103.41%}@font-face{font-family:\'Yeseva One Fallback\';src:local(\'Georgia\');size-adjust:100.07%}body{font-family:\'DM Sans Fallback\',sans-serif}h1{font-family:\'Yeseva One Fallback\',serif}</style></head><body><h1>Sargon Law Group</h1><p>Sargon Law Group helps injured people in Southern California recover.</p></body></html>';
-      const r = await scan('https://sargonlawgroup.com', html, { business_name: 'Sargon Law Group', fonts: ['DM Sans', 'DM Sans Fallback'] }, 'Sargon Law Group');
-      const fonts = r.branding?.fonts ?? [];
-      assert(!fonts.some((f) => /fallback/i.test(f)), `no fallback face is listed as a font (got ${fonts.join(' | ')})`);
-      assert(fonts.includes('DM Sans') && fonts.includes('Yeseva One') && new Set(fonts).size === fonts.length, `the real families are listed once each (got ${fonts.join(' | ')})`);
+      assert(fallbackFaceFamily('DM Sans Fallback') === 'DM Sans' && fallbackFaceFamily('dm sans fallback') === 'dm sans' && fallbackFaceFamily(realFontFamily('__DM_Sans_Fallback_3b8f2a')) === 'DM Sans', 'a fallback face names the family it stands in for');
+      assert(fallbackFaceFamily('Open Sans') === undefined && fallbackFaceFamily('Cabin Sketch') === undefined && fallbackFaceFamily('Alegreya SC') === undefined && fallbackFaceFamily('Fallback') === undefined, 'a name that does not end in " Fallback" has no such family');
+      assert(realFontFamily('Open_Sans_bad') === 'Open Sans bad' && realFontFamily('__Open_Sans_ab12cd') === 'Open Sans', 'a hash is six or more hex digits');
+      const faces = (order: 'fallback-first' | 'real-first') => {
+        const fb = '@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial\');font-weight:400 500;size-adjust:103.41%}@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial Bold\');font-weight:700;size-adjust:101.93%}@font-face{font-family:\'Yeseva One Fallback\';src:local(\'Georgia\');size-adjust:100.07%}';
+        const real = '@font-face{font-family:\'DM Sans\';font-weight:400 700;src:url(/dm-sans-variable-latin.woff2) format(\'woff2\')}@font-face{font-family:\'Yeseva One\';font-weight:400;src:url(/yeseva-one-regular-latin.woff2) format(\'woff2\')}';
+        return `<!doctype html><html><head><title>Sargon Law Group</title><style>${order === 'fallback-first' ? fb + real : real + fb}</style></head><body><h1>Sargon Law Group</h1><p>Sargon Law Group helps injured people in Southern California recover.</p></body></html>`;
+      };
+      for (const order of ['fallback-first', 'real-first'] as const) {
+        for (const model of [[], ['DM Sans'], ['Yeseva One'], ['DM Sans', 'Yeseva One'], ['DM Sans', 'DM Sans Fallback']]) {
+          const r = await scan('https://sargonlawgroup.com', faces(order), { business_name: 'Sargon Law Group', fonts: model }, 'Sargon Law Group');
+          const fonts = [...(r.branding?.fonts ?? [])].sort();
+          assert(fonts.join('|') === 'DM Sans|Yeseva One', `${order}, model fonts [${model.join(', ')}]: exactly DM Sans and Yeseva One, no fallback face (got ${fonts.join(' | ')})`);
+        }
+      }
 
       const odd = '<!doctype html><html><head><title>Odd Fonts</title><style>@font-face{font-family:\'Open Sans\';src:url(/a.woff2)}@font-face{font-family:\'Cabin Sketch\';src:url(/b.woff2)}@font-face{font-family:\'Alegreya SC\';src:url(/c.woff2)}@font-face{font-family:\'Libre Fallback\';src:local(\'Arial\')}@font-face{font-family:\'Font Fallback\';src:local(\'Arial\')}@font-face{font-family:\'__Inter_3b8f2a\';src:url(/d.woff2)}@font-face{font-family:\'Inter\';src:url(/e.woff2)}</style></head><body><h1>Odd Fonts</h1><p>Odd Fonts is a Texas firm with an unusual set of typefaces on its site.</p></body></html>';
       const o = await scan('https://oddfonts.example.com', odd, { business_name: 'Odd Fonts', fonts: ['Open Sans', 'Cabin Sketch', 'Alegreya SC', 'Libre Fallback', 'Font Fallback', '__Inter_3b8f2a', 'Inter'] }, 'Odd Fonts');
@@ -499,6 +538,18 @@ async function main() {
       assert(!grounded('<div data-phone="716-272-2371" data-tel="7162722371"></div><p>Welcome</p>'), 'a number only in a data attribute does not ground it');
       assert(!grounded('<noscript><img src="/px.gif"></noscript><script>var n="716-272-2371"</script><p>Welcome</p>'), 'a number in a script next to a noscript block does not ground it');
       assert(!grounded('<a href=tel:5854662180>Call</a><p>Welcome</p>'), 'a different number in an unquoted tel: link does not ground it');
+      assert(!grounded('<script>var a = "<a href=tel:7162722371>x</a>"; var b = \'<a href="callto:7162722371">\';</script><p>Welcome</p>'), 'tel: and callto: text inside a script does not ground the number');
+      assert(!grounded('<script>document.write(\'<noscript>(716) 272-2371</noscript>\')</script><p>Welcome</p>'), 'a noscript written by a script does not ground the number');
+      assert(!grounded('<!-- <noscript>(716) 272-2371</noscript> --><!-- <a href=tel:7162722371>x</a> --><p>Welcome</p>'), 'a commented-out noscript or tel: link does not ground the number');
+      assert(!grounded('<template><noscript>(716) 272-2371</noscript><a href="tel:7162722371">x</a></template><p>Welcome</p>'), 'a noscript or tel: link inside a template does not ground the number');
+      assert(!grounded('<a data-href=tel:7162722371 data-x="1">x</a><a data-href="tel:7162722371">y</a><button onclick="location.href=\'tel:7162722371\'">z</button><p>Welcome</p>'), 'a data-href or onclick tel: does not ground the number');
+      assert(grounded('<p>x</p><a class="b" href=tel:7162722371>x</a>'), 'a real unquoted href=tel: still grounds the number after other markup');
+      assert(grounded('<script type="application/ld+json">{"telephone":"+1-716-272-2371"}</script><p>Welcome</p>'), 'a JSON-LD telephone still grounds the number');
+      assert(!grounded('<noscript data-x="(716) 272-2371">Enable JavaScript</noscript><noscript><img alt="(716) 272-2371" src="/p.gif"></noscript><p>Welcome</p>'), 'a number in a noscript tag attribute or in markup inside noscript does not ground the number');
+      assert(grounded('<p>Call 716&thinsp;272&thinsp;2371</p>') && grounded('<p>Call 716\u2212272\u22122371</p>') && grounded('<p>Call 716\u2014272\u20142371</p>') && grounded('<p>Call 716&middot;272&middot;2371</p>') && grounded('<p>Call 716\u00b7272\u00b72371</p>'), 'thin space, minus, em dash and middle dot separate the groups');
+      assert(!grounded('<p>Call 97162722371</p>'), 'a number inside a longer run of digits does not ground the number');
+      assert(!grounded('<p>Call 71627223710</p>'), 'a number followed by another digit does not ground the number');
+      assert(grounded('<p>Call 1 (716) 272-2371</p>') && grounded('<p>Call +1-716-272-2371</p>'), 'a leading 1 is allowed');
     }
   } finally {
     console.log = origLog;
