@@ -398,15 +398,26 @@ function officeCity(a: string): string | undefined {
   return name ? `${name}|${m[2]}` : undefined;
 }
 
+/** A line with no suffix and no comma before the city has the city in its street name; the other line's city is taken off its end. */
+function withoutCity(s: OfficeStreet, other: string): OfficeStreet {
+  const city = officeCity(other)?.split('|')[0];
+  return !s.suffix && city && s.core.endsWith(` ${city}`) ? { ...s, core: s.core.slice(0, -city.length - 1) } : s;
+}
+
 /**
  * Two lines are one office when the street number, the street name, the street-type suffix (or its absence on one line) and any trailing directional agree,
  * and the ZIP agrees or, when a line has no ZIP, the whole city and the state agree.
  */
 function sameOffice(a: string, b: string): boolean {
   if (a === b) return true;
-  const sa = officeStreet(a);
-  const sb = officeStreet(b);
-  if (!sa || !sb || sa.num !== sb.num || sa.core !== sb.core || sa.post !== sb.post) return false;
+  let sa = officeStreet(a);
+  let sb = officeStreet(b);
+  if (!sa || !sb) return false;
+  if (sa.core !== sb.core) {
+    sa = withoutCity(sa, b);
+    sb = withoutCity(sb, a);
+  }
+  if (sa.num !== sb.num || sa.core !== sb.core || sa.post !== sb.post) return false;
   if (sa.suffix && sb.suffix && sa.suffix !== sb.suffix) return false;
   const za = officeZip(a);
   const zb = officeZip(b);

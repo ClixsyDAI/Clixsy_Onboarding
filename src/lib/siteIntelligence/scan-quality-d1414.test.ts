@@ -468,6 +468,10 @@ async function main() {
       assert(same('100 2nd St, Springfield, IL 62701', '100 Second Street, Springfield, IL 62701') && same('100 1st Ave, Springfield, IL 62701', '100 First Avenue, Springfield, IL 62701'), '2nd and Second, 1st and First are one street');
       assert(separate('100 21st St, Springfield, IL 62701', '100 1st St, Springfield, IL 62701'), '21st and 1st are two streets');
       assert(same('176 US-206, Hillsborough, NJ 08844', '176 US Highway 206, Hillsborough, NJ 08844'), 'US-206 and US Highway 206 are one street');
+      assert(same('176 US-206, Hillsborough, NJ 08844', '176 US-206 Hillsborough, NJ 08844') && same('176 US-206 Hillsborough, NJ 08844', '176 US-206, Hillsborough, NJ 08844'), 'a street with no suffix, written with and without a comma before the city, is one office');
+      assert(separate('176 US-206 Hillsborough, NJ 08844', '176 US-206, Somerville, NJ 08876') && separate('176 US-206 Hillsborough, NJ 08844', '176 US-206, Hillsborough, NJ 08845') && separate('176 US-206 Hillsborough, NJ', '176 US-206, Hillsborough, NJ 08844'), 'a different city, a different ZIP, or no ZIP on the no-comma line is not that merge');
+      const doorWorks = dedupeOfficeAddresses(['355 W Summit Street, Bridgewater NJ 08807', '10 Bushes Lane, Elmwood Park, NJ 07407', '176 US-206, Hillsborough, NJ 08844', '176 US-206 Hillsborough, NJ 08844']);
+      assert(doorWorks.length === 3 && doorWorks[2] === '176 US-206, Hillsborough, NJ 08844', `Door Works: the model's four lines are three offices (got ${doorWorks.length})`);
       assert(same('100 US Highway 31 N, Greenwood, IN 46142', '100 US-31 N, Greenwood, IN 46142'), 'US Highway 31 N and US-31 N are one street');
       assert(same('100 N Central Expy, Dallas, TX 75201', '100 N Central Expressway, Dallas, TX 75201'), 'Expy and Expressway are one street');
       assert(same('100 Mt Pleasant Rd, Springfield, IL 62701', '100 Mount Pleasant Road, Springfield, IL 62701'), 'Mt and Mount are one word');
