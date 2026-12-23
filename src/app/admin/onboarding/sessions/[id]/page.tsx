@@ -197,7 +197,7 @@ export default function SessionDetailPage({ params }: { params: Promise<{ id: st
     try {
       const result = await getAmBypassLinkAction(id);
       if (!result.ok) throw new Error(result.error);
-      const url = `${window.location.origin}/onboarding/${result.token}?am=${encodeURIComponent(result.sig)}`;
+      const url = `${window.location.origin}/onboarding/${result.token}?am=${encodeURIComponent(result.sig)}&amid=${encodeURIComponent(result.amId)}`;
       await navigator.clipboard.writeText(url);
       setCopiedAmLink(true);
       setTimeout(() => setCopiedAmLink(false), 1500);

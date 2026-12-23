@@ -78,6 +78,7 @@ const CLIXSY_LOGO_URL = 'https://res.cloudinary.com/dovgh19xr/image/upload/v1766
 export default function OnboardingShell({
   token,
   amToken = null,
+  amId = null,
   view = null,
 }: {
   token: string;
@@ -87,6 +88,8 @@ export default function OnboardingShell({
    * and down to the Wizard so mutating calls can attach it as a header.
    */
   amToken?: string | null;
+  /** The AM identity from the URL's `amid` query param, verified server-side with the signature. */
+  amId?: string | null;
   /**
    * Step 3: the `view` query param. When 'access' on a submitted session,
    * render the post-submit access-update view instead of the wizard. When
@@ -113,7 +116,7 @@ export default function OnboardingShell({
     try {
       let resp: Response;
       try {
-        const amQuery = amToken ? `&am=${encodeURIComponent(amToken)}` : '';
+        const amQuery = amToken ? `&am=${encodeURIComponent(amToken)}${amId ? `&amid=${encodeURIComponent(amId)}` : ''}` : '';
         resp = await fetch(`/api/public/onboarding/session?token=${encodeURIComponent(token)}${amQuery}`, {
           cache: 'no-store',
         });
@@ -164,7 +167,7 @@ export default function OnboardingShell({
     } finally {
       setLoading(false);
     }
-  }, [token, amToken]);
+  }, [token, amToken, amId]);
 
   useEffect(() => {
     void fetchSession();
@@ -291,6 +294,7 @@ export default function OnboardingShell({
         <PostSubmitAccessView
           token={token}
           amToken={amToken}
+          amId={amId}
           isAmBypass={payload.session.isAmBypass ?? false}
           flowVersion={payload.session.flowVersion}
           initialAccessAnswers={payload.answers['access_checklist']?.answers ?? {}}
@@ -321,6 +325,7 @@ export default function OnboardingShell({
         vertical={payload.session.vertical}
         isAmBypass={payload.session.isAmBypass ?? false}
         amToken={amToken}
+          amId={amId}
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         siteIntelligence={editing ? null : (payload.siteIntelligence as any)}
         pendingSiteIntelligence={editing ? null : (payload.siteIntelligencePending ?? null)}

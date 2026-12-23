@@ -10,6 +10,7 @@ interface PostSubmitAccessViewProps {
   token: string;
   /** Bypass signature from the URL, sent as the x-am-bypass header. */
   amToken?: string | null;
+  amId?: string | null;
   isAmBypass?: boolean;
   flowVersion: 'v1' | 'v2';
   /**
@@ -38,6 +39,7 @@ interface PostSubmitAccessViewProps {
 export default function PostSubmitAccessView({
   token,
   amToken = null,
+  amId = null,
   isAmBypass = false,
   flowVersion,
   initialAccessAnswers,
@@ -47,7 +49,7 @@ export default function PostSubmitAccessView({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const backHref = `/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}` : ''}`;
+  const backHref = `/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}${amId ? `&amid=${encodeURIComponent(amId)}` : ''}` : ''}`;
 
   // Saves run one after another, each sending the newest values, so a quick
   // second change can never be overwritten by an older request finishing late.
@@ -62,7 +64,7 @@ export default function PostSubmitAccessView({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
         },
         body: JSON.stringify({ token, answers: latest.current }),
       });

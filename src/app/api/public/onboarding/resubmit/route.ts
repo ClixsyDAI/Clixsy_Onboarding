@@ -67,6 +67,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'PIN verification required' }, { status: 401 });
     }
     const isAmBypass = access.isAmBypass;
+    const amId = access.amId;
 
     if (session.status !== 'submitted') {
       return NextResponse.json({ error: 'Session has not been submitted yet' }, { status: 400 });
@@ -123,6 +124,7 @@ export async function POST(request: NextRequest) {
         session,
         kind: 'submission',
         isAmBypass,
+        amId,
         route: ROUTE,
         note: 'Base rebuilt from the stored answers before a resubmission; no earlier submission version was found.',
       });
@@ -157,11 +159,11 @@ export async function POST(request: NextRequest) {
     const identityChanges = changes.filter(
       (c) => IDENTITY_FIELDS.some((f) => f.path === c.path) && text(c.before) !== text(c.after),
     );
-    if (identityChanges.length > 0 && !(await logIdentityChange(session, lastVersion + 1, identityChanges))) {
+    if (identityChanges.length > 0 && !(await logIdentityChange(session, lastVersion + 1, identityChanges, amId))) {
       return databaseUnavailable();
     }
 
-    if (conflicts.length > 0 && !(await logFieldConflicts(session, lastVersion + 1, conflicts))) {
+    if (conflicts.length > 0 && !(await logFieldConflicts(session, lastVersion + 1, conflicts, amId))) {
       return databaseUnavailable();
     }
 
@@ -196,6 +198,7 @@ export async function POST(request: NextRequest) {
       session,
       kind: 'submission',
       isAmBypass,
+      amId,
       route: ROUTE,
     });
     if (version === null) {
@@ -208,6 +211,7 @@ export async function POST(request: NextRequest) {
       {
         version,
         viaAmBypass: isAmBypass,
+        ...(amId ? { amId } : {}),
         changedFields: changes.map((c) => c.path),
       },
       {
@@ -307,9 +311,11 @@ async function logIdentityChange(
   session: { id: string; client_id: string },
   version: number | null,
   identityChanges: { path: string; before: unknown; after: unknown }[],
+  amId: string | null,
 ): Promise<boolean> {
   return writeReviewRow(session, 'onboarding.resubmit_identity_change', (workbookId) => ({
     actor: 'onboarding_resubmit',
+    ...(amId ? { amId } : {}),
     session_id: session.id,
     version,
     test: isTestWorkbookId(workbookId),
@@ -329,9 +335,11 @@ async function logFieldConflicts(
   session: { id: string; client_id: string },
   version: number | null,
   conflicts: { path: string; base: unknown; staff: unknown; client: unknown }[],
+  amId: string | null,
 ): Promise<boolean> {
   return writeReviewRow(session, 'onboarding.resubmit_field_conflict', (workbookId) => ({
     actor: 'onboarding_resubmit',
+    ...(amId ? { amId } : {}),
     session_id: session.id,
     version,
     test: isTestWorkbookId(workbookId),

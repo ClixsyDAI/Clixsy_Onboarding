@@ -4,7 +4,7 @@ import { getSessionByToken } from '@/lib/supabase/server';
 
 interface OnboardingPageProps {
   params: Promise<{ token: string }>;
-  searchParams: Promise<{ am?: string; view?: string }>;
+  searchParams: Promise<{ am?: string; amid?: string; view?: string }>;
 }
 
 /**
@@ -22,7 +22,7 @@ export default async function OnboardingPage({ params, searchParams }: Onboardin
   const { token } = await params;
   // Sprint 2 / #4: AM-bypass signature rides the `am` query param. Passed
   // through verbatim — verification is server-side in every API route.
-  const { am, view } = await searchParams;
+  const { am, amid, view } = await searchParams;
 
   // An unknown token answers 404 with the branded not-found page. A failed
   // lookup throws into the branded error page.
@@ -35,7 +35,7 @@ export default async function OnboardingPage({ params, searchParams }: Onboardin
   }
   if (session === null) notFound();
 
-  return <OnboardingShell token={token} amToken={am ?? null} view={view ?? null} />;
+  return <OnboardingShell token={token} amToken={am ?? null} amId={amid ?? null} view={view ?? null} />;
 }
 
 export async function generateMetadata() {

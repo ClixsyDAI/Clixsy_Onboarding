@@ -23,7 +23,7 @@ import { cookies } from 'next/headers';
 import type { NextRequest } from 'next/server';
 import { verifySessionCookie, PIN_COOKIE_NAME } from './pin-cookie';
 import { gateDecision, type SessionPinState } from './pin';
-import { isAmBypassRequest } from './am-bypass';
+import { resolveAmBypass } from './am-bypass';
 
 export interface SessionRow {
   id: string;
@@ -90,7 +90,7 @@ export async function checkSessionGuard(session: SessionRow): Promise<GuardResul
 //     route gates its audit/tracking writes on it consistently.
 
 export type AccessDecision =
-  | { kind: 'ok'; pinSet: boolean; isAmBypass: boolean }
+  | { kind: 'ok'; pinSet: boolean; isAmBypass: boolean; amId: string | null }
   | { kind: 'needs_pin' }
   | { kind: 'locked'; lock: 'permanent' | 'rate_limited'; retryAfter?: string };
 
@@ -100,12 +100,12 @@ export type AccessDecision =
  * which swaps checkSessionGuard for an in-memory test shim — can reuse
  * the exact same rule without going through the live guard.
  */
-export function decideAccess(guard: GuardResult, isAmBypass: boolean): AccessDecision {
+export function decideAccess(guard: GuardResult, isAmBypass: boolean, amId: string | null = null): AccessDecision {
   if (guard.kind === 'locked') return guard; // lock always wins
   if (guard.kind === 'needs_pin') {
-    return isAmBypass ? { kind: 'ok', pinSet: true, isAmBypass: true } : { kind: 'needs_pin' };
+    return isAmBypass ? { kind: 'ok', pinSet: true, isAmBypass: true, amId } : { kind: 'needs_pin' };
   }
-  return { kind: 'ok', pinSet: guard.pinSet, isAmBypass };
+  return { kind: 'ok', pinSet: guard.pinSet, isAmBypass, amId: isAmBypass ? amId : null };
 }
 
 /**
@@ -122,7 +122,7 @@ export async function resolveSessionAccess(
   const guard = await checkSessionGuard(session);
   // Skip the bypass-signature work entirely when the guard already says
   // ok-without-PIN — saves an HMAC on the common legacy-session path.
-  const isAmBypass =
-    guard.kind === 'locked' ? false : isAmBypassRequest(session.id, request);
-  return decideAccess(guard, isAmBypass);
+  const bypass =
+    guard.kind === 'locked' ? { valid: false, amId: null } : resolveAmBypass(session.id, request);
+  return decideAccess(guard, bypass.valid, bypass.amId);
 }

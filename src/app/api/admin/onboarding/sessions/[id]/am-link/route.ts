@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceRoleClient } from '@/lib/supabase/server';
 import { checkBearerToken } from '@/lib/onboarding/bearer-auth';
-import { signAmBypass } from '@/lib/onboarding/am-bypass';
+import { signAmBypass, isValidAmId, ONBOARDING_ADMIN_AM_ID } from '@/lib/onboarding/am-bypass';
 import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failure';
 
 /**
@@ -27,7 +27,11 @@ import { databaseUnavailable, isDatabaseFailure } from '@/lib/supabase/db-failur
  * /api/onboarding/sessions/[id]/token route, which audits each
  * access on its side (source: "view_form").
  *
- * Response: { amSignature: string }. The signature is a credential
+ * With a body { email } the signature also covers that staff email
+ * (HMAC over "am-bypass.<sessionId>.<email>") and the response carries
+ * amId; the link is then /onboarding/<token>?am=<sig>&amid=<email>.
+ *
+ * Response: { amSignature: string, amId?: string }. The signature is a credential
  * (it waives the PIN for this session) — Cache-Control: no-store,
  * and it must never be sent to clients. It lives exactly as long
  * as the session token it accompanies.
@@ -42,6 +46,25 @@ export async function POST(
       { error: 'Unauthorized', reason: auth.reason },
       { status: 401 }
     );
+  }
+
+  // Optional JSON body { email }: the staff user minting the link. Omitted by
+  // callers that predate it, which get the original session-only signature.
+  let amId: string | null = null;
+  const rawBody = await request.text().catch(() => '');
+  if (rawBody.trim()) {
+    let email: unknown;
+    try {
+      email = (JSON.parse(rawBody) as { email?: unknown } | null)?.email;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    if (email !== undefined) {
+      if (!isValidAmId(email) || email === ONBOARDING_ADMIN_AM_ID) {
+        return NextResponse.json({ error: 'email must be a valid email address' }, { status: 400 });
+      }
+      amId = email;
+    }
   }
 
   try {
@@ -70,7 +93,7 @@ export async function POST(
     }
 
     return NextResponse.json(
-      { amSignature: signAmBypass(id) },
+      { amSignature: signAmBypass(id, amId), ...(amId ? { amId } : {}) },
       { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (error) {

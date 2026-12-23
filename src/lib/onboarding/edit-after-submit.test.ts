@@ -481,6 +481,40 @@ async function main() {
       db.onboarding_answer_drafts.push({ session_id: SESSION_ID, step_key: "goals_strategy", answers: { success_definition: "Via AM" } });
       const res = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }, { "x-am-bypass": signAmBypass(SESSION_ID) }));
       assert(res.status === 200 && rpcCalls[0]?.p_actor_type === "am", "an AM-link resubmission is actor_type am");
+      assert(rpcCalls[0]?.p_actor === "am-link" && !JSON.stringify(db.onboarding_audit_events).includes("amId"), "an old link (no identity) records plain am-link and no amId");
+
+      const AM_EMAIL = "am.person@clixsy.com";
+      const identityDraft = { session_id: SESSION_ID, step_key: "business_overview", answers: { business_name: "Brand New Co", business_phone: "555-0101", physical_address: "1 Main St" } };
+      installStub();
+      seed();
+      db.onboarding_answer_drafts.push({ ...identityDraft });
+      const viaNew = await resubmit(
+        post("/api/public/onboarding/resubmit", { token: TOKEN }, { "x-am-bypass": signAmBypass(SESSION_ID, AM_EMAIL), "x-am-id": AM_EMAIL }),
+      );
+      assert(viaNew.status === 200 && rpcCalls[0]?.p_actor_type === "am" && rpcCalls[0]?.p_actor === `am-link:${AM_EMAIL}`, "a new AM link records the verified email in the version actor");
+      const newAudit = db.onboarding_audit_events.find((e) => e.event_type === "session_resubmitted");
+      assert(JSON.stringify(newAudit?.detail ?? newAudit?.event_data ?? newAudit).includes(`"amId":"${AM_EMAIL}"`), "the session_resubmitted audit event carries amId");
+      assert(db.admin_activity_log.length === 1 && (db.admin_activity_log[0].detail as Row).amId === AM_EMAIL, "the review activity-log row carries amId");
+
+      installStub();
+      seed();
+      db.onboarding_answer_drafts.push({ ...identityDraft });
+      const tampered = await resubmit(
+        post("/api/public/onboarding/resubmit", { token: TOKEN }, { "x-am-bypass": signAmBypass(SESSION_ID, AM_EMAIL), "x-am-id": "someone.else@clixsy.com" }),
+      );
+      assert(
+        tampered.status === 200 && rpcCalls[0]?.p_actor_type === "client" && !JSON.stringify(db).includes("someone.else") && !JSON.stringify(db.onboarding_audit_events).includes("amId"),
+        "a tampered amid is not a bypass (like a bad signature; on a PIN-set session it needs the PIN): the identity is never recorded, the request is treated as the client's own",
+      );
+
+      installStub();
+      seed();
+      db.onboarding_answer_drafts.push({ ...identityDraft });
+      const client = await resubmit(post("/api/public/onboarding/resubmit", { token: TOKEN }));
+      assert(client.status === 200 && rpcCalls[0]?.p_actor_type === "client" && rpcCalls[0]?.p_actor === "client", "a client's own resubmission records the client actor");
+      const clientAudit = db.onboarding_audit_events.find((e) => e.event_type === "session_resubmitted");
+      assert(!JSON.stringify(clientAudit).includes("amId") && JSON.stringify(clientAudit).includes('"viaAmBypass":false'), "and its audit event has no amId");
+      assert(db.admin_activity_log.length === 1 && !("amId" in (db.admin_activity_log[0].detail as Row)), "and its review row has no amId");
 
       installStub();
       seed();

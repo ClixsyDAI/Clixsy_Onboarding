@@ -22,6 +22,7 @@ interface ThankYouProps {
    * PIN-set session — keeps the star UI from logging an error.
    */
   amToken?: string | null;
+  amId?: string | null;
   isAmBypass?: boolean;
   /** v2 sessions get the post-submit "Update account access" and "Edit your answers" entries. */
   flowVersion?: 'v1' | 'v2';
@@ -54,7 +55,7 @@ interface ThankYouProps {
  * we avoid an external redirect because there's no guaranteed
  * brand-home URL for every deployment.
  */
-export default function ThankYou({ companyName, accountManagerName, token, amToken = null, isAmBypass = false, flowVersion, changesReceived = false }: ThankYouProps) {
+export default function ThankYou({ companyName, accountManagerName, token, amToken = null, amId = null, isAmBypass = false, flowVersion, changesReceived = false }: ThankYouProps) {
   const [hoveredStar, setHoveredStar] = useState(0);
   const [selectedRating, setSelectedRating] = useState<number>(0);
   const [submittingRating, setSubmittingRating] = useState(false);
@@ -102,7 +103,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+            ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
           },
           body: JSON.stringify({ token, rating }),
         });
@@ -117,7 +118,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
         setSubmittingRating(false);
       }
     },
-    [token, isAmBypass, amToken]
+    [token, isAmBypass, amToken, amId]
   );
 
   const handleStarClick = (n: number) => {
@@ -259,7 +260,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
               </button>
               {flowVersion === 'v2' && (
                 <Link
-                  href={`/onboarding/${encodeURIComponent(token)}?view=access${amToken ? `&am=${encodeURIComponent(amToken)}` : ''}`}
+                  href={`/onboarding/${encodeURIComponent(token)}?view=access${amToken ? `&am=${encodeURIComponent(amToken)}${amId ? `&amid=${encodeURIComponent(amId)}` : ''}` : ''}`}
                   className="block w-full mt-3 py-3 text-center border border-[var(--border2)] text-[var(--text)] rounded-lg font-semibold hover:bg-[var(--card2)] transition-colors"
                 >
                   Update account access
@@ -269,7 +270,7 @@ export default function ThankYou({ companyName, accountManagerName, token, amTok
                 // A full page load, not a client-side Link: the wizard has to
                 // fetch the saved answers fresh, including any just resubmitted.
                 <a
-                  href={`/onboarding/${encodeURIComponent(token)}?view=edit${amToken ? `&am=${encodeURIComponent(amToken)}` : ''}`}
+                  href={`/onboarding/${encodeURIComponent(token)}?view=edit${amToken ? `&am=${encodeURIComponent(amToken)}${amId ? `&amid=${encodeURIComponent(amId)}` : ''}` : ''}`}
                   className="block w-full mt-3 py-3 text-center border border-[var(--border2)] text-[var(--text)] rounded-lg font-semibold hover:bg-[var(--card2)] transition-colors"
                 >
                   Edit your answers
