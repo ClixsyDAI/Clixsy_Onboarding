@@ -14,16 +14,22 @@
 // 11. Saves of one step land in order: the newest value is what the server ends with.
 // 12. Save and exit shows Saving while it waits on another step's save and does not leave early.
 // 13. A sidebar step jump goes through the same queue: the newest value lands last.
-// 14. So does Next.
+// 14. So does handleNext itself (defence in depth: the real Next button is disabled while its own step saves).
 // 15. A save queued behind a failed save of the same step still runs.
 // 16. Saved clears when a new save starts, so a failed Next does not leave it showing.
 // 17. Save and exit shows the server's own message when another step's save fails with one.
+// 18. Another step's save starting does not clear a failure message the exit is about to show.
+// 19. The viewed step's message wins over another step's.
+// 20. Among other steps' failures the first message wins, offline ones included.
+// 21. An offline failure on another step shows the plain message, not the browser text.
+// 22. A second Save and exit starts from a clean slate.
+// 23. A failure whose message was cleared by the exit's own save still gives the plain message.
 // fetch is stubbed; nothing touches the network.
 
 import { JSDOM } from 'jsdom';
 import { createElement, act } from 'react';
 
-console.log('[[SUITE-CONTRACT]] sections=17');
+console.log('[[SUITE-CONTRACT]] sections=23');
 
 let failed = false;
 function assert(cond: boolean, label: string) {
@@ -53,7 +59,7 @@ const realFetch = globalThis.fetch;
 let saveStatus = 200;
 let saveDelayMs = 0;
 let failNetwork = false;
-type Reply = { status?: number; delay?: number; body?: string; type?: string };
+type Reply = { status?: number; delay?: number; body?: string; type?: string; network?: boolean };
 let saveRule: ((body: Save, n: number) => Reply) | null = null;
 let db: Record<string, Record<string, unknown>> = {};
 function stubFetch() {
@@ -73,6 +79,7 @@ function stubFetch() {
       const delay = rule.delay ?? saveDelayMs;
       if (saveRule) {
         if (delay) await new Promise((r) => setTimeout(r, delay));
+        if (rule.network) throw new TypeError('Failed to fetch');
         const status = rule.status ?? 200;
         if (status === 200 && rule.body === undefined) db[sent.stepKey] = sent.answers;
         return new Response(rule.body ?? JSON.stringify(status === 200 ? { success: true } : { error: 'Failed to save answers' }), { status, headers: { 'Content-Type': rule.type ?? 'application/json' } });
@@ -332,7 +339,7 @@ async function main() {
     assert(db.goals_strategy?.success_definition === 'S2b', 'an autosave then a sidebar jump: the server ends with the newest value');
     await act(async () => { root.unmount(); });
 
-    console.log('--- 14. Next queues behind the step save ---');
+    console.log('--- 14. defence in depth: handleNext itself queues behind the step save ---');
     root = await open(undefined, { physical_address: '1 Main St', business_phone: '(555) 010-1010' });
     saveRule = (_b, n) => (n === 1 ? { delay: 1500 } : {});
     await type('business_name', 'S2a');
@@ -343,7 +350,7 @@ async function main() {
     const reactProps = (next as unknown as Record<string, { onClick: () => void }>)[Object.keys(next).find((k) => k.startsWith('__reactProps$'))!];
     await act(async () => { reactProps.onClick(); });
     await wait(4500);
-    assert(db.business_overview?.business_name === 'S2b', 'an autosave then Next: the server ends with the newest value');
+    assert(db.business_overview?.business_name === 'S2b', 'defence in depth, handleNext called directly: an autosave then Next, the server ends with the newest value');
     await act(async () => { root.unmount(); });
 
     console.log('--- 15. a save behind a failed save still runs ---');
@@ -379,11 +386,107 @@ async function main() {
     await wait(2800);
     assert(!exitScreen() && footer().includes('Goals are too long') && !footer().includes(friendly), 'the footer shows the server message, not the generic one');
     await act(async () => { root.unmount(); });
+
+    const body = (error: string) => JSON.stringify({ error });
+    const startOnGoals = async () => open(undefined, undefined, 3);
+
+    console.log('--- 18. another step save starting does not clear the failure message ---');
+    root = await startOnGoals();
+    saveRule = (b, n) => (b.stepKey === 'goals_strategy' ? (n === 1 ? { delay: 1500 } : {}) : { status: 500, body: body('BO says no') });
+    await type('success_definition', 'X3a');
+    await wait(1000);
+    await type('success_definition', 'X3b');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await type('business_name', 'X3bo');
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(3800);
+    assert(!exitScreen() && footer().includes('BO says no') && !footer().includes(friendly), 'the failed step message is still shown after the other step queued save started');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 19. the viewed step message wins over another step ---');
+    root = await startOnGoals();
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { delay: 2000, status: 500, body: body('B from goals') } : { status: 500, body: body('A from BO') });
+    await type('success_definition', 'g');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await type('business_name', 'X3bo');
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(3500);
+    assert(footer().includes('A from BO') && !footer().includes('B from goals'), 'the message of the step on screen is shown');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 20. the first failure of the other steps wins ---');
+    root = await startOnGoals();
+    saveRule = (b) => (b.stepKey !== 'goals_strategy' ? {} : b.answers.success_definition === 'one' ? { delay: 1500, network: true } : { status: 500, body: body('second goals message') });
+    await type('success_definition', 'one');
+    await wait(1000);
+    await type('success_definition', 'two');
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(4000);
+    assert(!exitScreen() && footer().includes(friendly) && !footer().includes('second goals message'), 'the first failure (offline) is the one shown');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 21. an offline failure on another step shows the plain message ---');
+    root = await startOnGoals();
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { delay: 1500, network: true } : {});
+    await type('success_definition', 'one');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(2500);
+    assert(!exitScreen() && footer().includes(friendly) && !footer().includes('Failed to fetch'), 'the plain message, not the browser text');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 22. a second Save and exit starts from a clean slate ---');
+    root = await startOnGoals();
+    let goalsCalls = 0;
+    saveRule = (b) => {
+      if (b.stepKey !== 'goals_strategy') return {};
+      goalsCalls += 1;
+      return goalsCalls === 1 ? { delay: 1500, status: 500, body: body('first message') } : { status: 500, body: body('second message') };
+    };
+    await type('success_definition', 'one');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(2500);
+    assert(footer().includes('first message'), 'the first exit shows the first message');
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(1000);
+    assert(footer().includes('second message') && !footer().includes('first message'), 'the second exit shows the new message');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 23. a message the client cleared by editing falls back to the plain one ---');
+    root = await startOnGoals();
+    let boCalls = 0;
+    saveRule = (b) => {
+      if (b.stepKey === 'goals_strategy') return { delay: 2500 };
+      boCalls += 1;
+      return boCalls === 1 ? { status: 500, body: body('A late') } : {};
+    };
+    await type('success_definition', 'g');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await type('business_name', 'late');
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(300);
+    assert(document.body.textContent!.includes('A late'), 'the failed step message shows while the exit waits');
+    await type('business_name', 'later');
+    await wait(2500);
+    assert(!exitScreen() && footer().includes(friendly) && !footer().includes('A late'), 'the exit failed and says so with the plain message');
+    await act(async () => { root.unmount(); });
   } finally {
     console.error = origError;
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=17');
+  console.log('[[SUITE-END]] sections=23');
   process.exit(failed ? 1 : 0);
 }
 
