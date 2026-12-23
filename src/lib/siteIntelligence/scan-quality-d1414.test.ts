@@ -20,9 +20,9 @@ import { groundAddress, addressSearchText, structuredAddresses, extractStreetAdd
 import { passesSummaryHygiene } from './extraction-sanitisers';
 import { isNonPublicAddress, readCapped, setHostResolver } from './first-party-style';
 import { dedupeOfficeAddresses } from './grounding';
-import { realFontFamily } from './branding-extractor';
+import { isShadowedFallback, realFontFamily } from './branding-extractor';
 
-console.log('[[SUITE-CONTRACT]] sections=11');
+console.log('[[SUITE-CONTRACT]] sections=12');
 
 const origLog = console.log;
 function assert(cond: boolean, label: string) {
@@ -425,26 +425,87 @@ async function main() {
       assert(dedupeOfficeAddresses(['100 Main St, Springfield, IL 62701', '100 Oak Ave, Springfield, IL 62701']).length === 2, 'two streets with one number in one city are two offices');
       assert(dedupeOfficeAddresses(['14300 Clay Terrace Blvd Suite 269, Carmel, IN', '14300 Clay Terrace Blvd, Suite 269, Carmel, IN 46032']).length === 1, 'a comma before the suite does not make a second office');
       assert(dedupeOfficeAddresses(['701 Howe Ave, Suite A-1, Sacramento, CA, 95825', '1100 Melody Ln, Suite 208, Roseville, CA, 95678-5203']).length === 2, 'offices written with a comma before the ZIP stay separate');
+
+      const zipLine = '9595 Whitley Dr Suite 203, Indianapolis, IN 46240';
+      const noZipLine = '9595 Whitley Dr Suite 203, Indianapolis, IN';
+      assert(dedupeOfficeAddresses([zipLine, noZipLine]).join('|') === zipLine, 'a ZIP line that comes first is the line kept');
+      assert(dedupeOfficeAddresses([noZipLine, zipLine]).join('|') === zipLine, 'a ZIP line that comes second replaces the line without one');
+      const separate = (a: string, b: string) => dedupeOfficeAddresses([a, b]).length === 2;
+      assert(separate('100 Main St, Springfield, IL', '100 Main St, Peoria, IL 61602'), 'a line without a ZIP and a line with one in another city are two offices');
+      assert(separate('100 Main St, Peoria, IL 61602', '100 Main St, Springfield, IL'), 'the same, with the ZIP line first');
+      assert(separate('100 Main St, Springfield, IL', '100 Main St, Peoria, IL'), 'two lines without a ZIP in different cities are two offices');
+      assert(separate('100 Main St, Springfield, IL 62701', '200 Main St, Springfield, IL 62701'), 'two street numbers on one street in one ZIP are two offices');
+      assert(separate('100 N Main St, Springfield, IL 62701', '100 N Oak St, Springfield, IL 62701'), 'N Main St and N Oak St are two offices');
+      assert(separate('100 West Main St, Springfield, IL', '100 West Oak St, Springfield, IL 62701'), 'West Main St and West Oak St are two offices');
+      assert(separate('100 Main St, Springfield, IL 62701', '100 Main Ave, Springfield, IL 62701'), 'Main St and Main Ave are two offices');
+      assert(separate('500 State Road 37, Martinsville, IN 46151', '500 State Road 44, Martinsville, IN 46151'), 'State Road 37 and State Road 44 are two offices');
+      assert(separate('100 US Highway 31 N, Greenwood, IN 46142', '100 US Highway 41 N, Greenwood, IN 46142'), 'US Highway 31 and US Highway 41 are two offices');
+      assert(separate('100 Main St, Springfield, IL', '100 Main St, Springfield, MA 01103'), 'Springfield IL and Springfield MA are two offices');
+      assert(separate('100 Main St, Kansas City, MO', '100 Main St, Kansas City, KS 66101'), 'Kansas City MO and Kansas City KS are two offices');
+      assert(separate('100 Main St, Salt Lake City, UT', '100 Main St, Oklahoma City, OK 73102'), 'Salt Lake City and Oklahoma City are two offices');
+      assert(separate('100 Main St, Fort Wayne, IN', '100 Main St, Wayne, NJ 07470'), 'Fort Wayne and Wayne are two offices');
+      assert(separate('100 Broadway, New York, NY', '100 Broadway, York, PA 17401'), 'New York and York are two offices');
+      assert(separate('500 Orange Ave, Orange, CA', '500 Orange Ave, Anaheim, CA 92805'), 'a city that is also a word of the street does not make a match');
+      const same = (a: string, b: string) => dedupeOfficeAddresses([a, b]).length === 1;
+      assert(same('100 Main Street, Springfield, IL 62701', '100 Main St, Springfield, IL 62701'), 'Street and St are one street');
+      assert(same('100 North Main Avenue, Springfield, IL', '100 N Main Ave, Springfield, IL 62701'), 'North and N, Avenue and Ave are the same');
+      assert(same('100 Main St Suite 200, Springfield, IL 62701', '100 Main St, Springfield, IL 62701'), 'a suite only on one line is the same office');
+      assert(same('605 S Palm Ave Titusville, FL 32796', '605 S Palm Ave, Titusville, FL'), 'a missing comma before the city is the same office');
+      assert(same('100 Broadway Suite 200, New York, NY 10001', '100 Broadway, New York, NY 10001'), 'a suite on a street with no suffix is the same office');
+      assert(separate('100 W St Charles Rd, Springfield, IL 62701', '100 W St Louis Rd, Springfield, IL 62701'), 'two streets that both start with St are two offices');
+      const vaughan = ['9595 Whitley Dr Suite 203, Indianapolis, IN', '201 Main St #104, Lafayette, IN', '4019 Columbus Ave Suite C, Anderson, IN', '125 E Charles St Suite 116, Muncie, IN', '14300 Clay Terrace Blvd Suite 269, Carmel, IN', '20 NW 3rd St, Suite 960, Evansville, IN', '515 N Washington St, Kokomo, IN',
+        '9595 Whitley Dr Suite 203, Indianapolis, IN 46240', '201 Main St #104, Lafayette, IN 47901', '4019 Columbus Ave Suite C, Anderson, IN 46013', '125 E Charles St Suite 116, Muncie, IN 47305', '14300 Clay Terrace Blvd, Suite 269, Carmel, IN 46032', '20 NW 3rd St, Suite 960, Evansville, IN 47708', '515 N Washington St, Kokomo, IN 46901'];
+      const vOut = dedupeOfficeAddresses(vaughan);
+      assert(vOut.length === 7 && vOut.every((a) => /\d{5}$/.test(a)), `the seven Vaughan offices come out as seven, each with a ZIP (got ${vOut.length})`);
     }
 
     // =========================================================
     out('--- 11. fonts: next/font fallback faces are the real family, once (sargonlawgroup.com) ---');
     {
-      assert(realFontFamily('DM Sans Fallback') === 'DM Sans' && realFontFamily('Yeseva One Fallback') === 'Yeseva One', 'a next/font fallback face names the font it stands in for');
-      assert(realFontFamily('__DM_Sans_Fallback_3b8f2a') === 'DM Sans' && realFontFamily('__Yeseva_One_a1b2c3d4') === 'Yeseva One', 'a hashed next/font family name is read back to the real family');
-      assert(realFontFamily('Open Sans') === 'Open Sans' && realFontFamily('Fallback') === 'Fallback', 'other names are left alone');
-      const html = '<!doctype html><html><head><title>Sargon Law Group</title><style>@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial\');size-adjust:103.41%}@font-face{font-family:\'Yeseva One Fallback\';src:local(\'Georgia\');size-adjust:100.07%}body{font-family:\'DM Sans Fallback\',sans-serif}h1{font-family:\'Yeseva One Fallback\',serif}</style></head><body><h1>Sargon Law Group</h1><p>Sargon Law Group helps injured people in Southern California recover.</p></body></html>';
+      assert(realFontFamily('__DM_Sans_3b8f2a') === 'DM Sans' && realFontFamily('__Yeseva_One_a1b2c3d4') === 'Yeseva One', 'a hashed next/font family name is read back to the real family');
+      assert(realFontFamily('__DM_Sans_Fallback_3b8f2a') === 'DM Sans Fallback', 'a hashed fallback face is read back to its own name');
+      assert(realFontFamily('Open Sans') === 'Open Sans' && realFontFamily('Fallback') === 'Fallback' && realFontFamily('Font Fallback') === 'Font Fallback', 'other names are left alone');
+      assert(isShadowedFallback('DM Sans Fallback', ['DM Sans', 'DM Sans Fallback']) && isShadowedFallback('dm sans fallback', ['DM Sans']), 'a fallback face is dropped when its real family is listed');
+      assert(!isShadowedFallback('Font Fallback', ['Font Fallback']) && !isShadowedFallback('Libre Fallback', ['Libre Fallback', 'Libre Baskerville']), 'a fallback face is kept when its real family is not listed');
+      assert(!isShadowedFallback('Open Sans', ['Open Sans', 'Open']) && !isShadowedFallback('Cabin Sketch', ['Cabin', 'Cabin Sketch']) && !isShadowedFallback('Alegreya SC', ['Alegreya', 'Alegreya SC']), 'a name that does not end in Fallback is never dropped');
+      const html = '<!doctype html><html><head><title>Sargon Law Group</title><style>@font-face{font-family:\'DM Sans\';src:url(/dm.woff2)}@font-face{font-family:\'Yeseva One\';src:url(/yeseva.woff2)}@font-face{font-family:\'DM Sans Fallback\';src:local(\'Arial\');size-adjust:103.41%}@font-face{font-family:\'Yeseva One Fallback\';src:local(\'Georgia\');size-adjust:100.07%}body{font-family:\'DM Sans Fallback\',sans-serif}h1{font-family:\'Yeseva One Fallback\',serif}</style></head><body><h1>Sargon Law Group</h1><p>Sargon Law Group helps injured people in Southern California recover.</p></body></html>';
       const r = await scan('https://sargonlawgroup.com', html, { business_name: 'Sargon Law Group', fonts: ['DM Sans', 'DM Sans Fallback'] }, 'Sargon Law Group');
       const fonts = r.branding?.fonts ?? [];
       assert(!fonts.some((f) => /fallback/i.test(f)), `no fallback face is listed as a font (got ${fonts.join(' | ')})`);
       assert(fonts.includes('DM Sans') && fonts.includes('Yeseva One') && new Set(fonts).size === fonts.length, `the real families are listed once each (got ${fonts.join(' | ')})`);
+
+      const odd = '<!doctype html><html><head><title>Odd Fonts</title><style>@font-face{font-family:\'Open Sans\';src:url(/a.woff2)}@font-face{font-family:\'Cabin Sketch\';src:url(/b.woff2)}@font-face{font-family:\'Alegreya SC\';src:url(/c.woff2)}@font-face{font-family:\'Libre Fallback\';src:local(\'Arial\')}@font-face{font-family:\'Font Fallback\';src:local(\'Arial\')}@font-face{font-family:\'__Inter_3b8f2a\';src:url(/d.woff2)}@font-face{font-family:\'Inter\';src:url(/e.woff2)}</style></head><body><h1>Odd Fonts</h1><p>Odd Fonts is a Texas firm with an unusual set of typefaces on its site.</p></body></html>';
+      const o = await scan('https://oddfonts.example.com', odd, { business_name: 'Odd Fonts', fonts: ['Open Sans', 'Cabin Sketch', 'Alegreya SC', 'Libre Fallback', 'Font Fallback', '__Inter_3b8f2a', 'Inter'] }, 'Odd Fonts');
+      const of = o.branding?.fonts ?? [];
+      assert(['Open Sans', 'Cabin Sketch', 'Alegreya SC', 'Libre Fallback', 'Font Fallback', 'Inter'].every((f) => of.includes(f)), `names with no real family listed are kept (got ${of.join(' | ')})`);
+      assert(new Set(of.map((f) => f.toLowerCase())).size === of.length, `a hashed name and its real family are listed once (got ${of.join(' | ')})`);
+    }
+
+    // =========================================================
+    out('--- 12. phone grounding: the ways a served page writes its number ---');
+    {
+      const grounded = (html: string) => isGroundedPhone('(716) 272-2371', phoneEvidenceText(html));
+      assert(grounded('<a href=tel:7162722371>Call</a>'), 'an unquoted href=tel: link grounds the number');
+      assert(grounded('<a href=tel:+17162722371 class=btn>Call</a>'), 'an unquoted tel: link followed by another attribute grounds the number');
+      assert(grounded('<a href="callto:7162722371">Call</a>'), 'a callto: link grounds the number');
+      assert(grounded('<a href=callto:716-272-2371>Call</a>'), 'an unquoted callto: link grounds the number');
+      assert(grounded('<noscript><p>Call (716) 272-2371</p></noscript>'), 'a number inside <noscript> grounds the number');
+      assert(grounded('<p>Call 716\u2011272\u20112371</p>'), 'a non-breaking hyphen between the groups grounds the number');
+      assert(grounded('<p>Call 716\u2013272\u20132371</p>'), 'an en dash between the groups grounds the number');
+      assert(grounded('<p>Call 716\u2012272\u20122371</p>'), 'a figure dash between the groups grounds the number');
+      assert(grounded('<p>Call (716) 272&#8209;2371</p>'), 'a numeric entity for the non-breaking hyphen grounds the number');
+      assert(grounded('<p>Call 716&ndash;272&ndash;2371</p>'), 'an &ndash; entity grounds the number');
+      assert(!grounded('<script>window.phone = "(716) 272-2371"</script><p>Welcome</p>'), 'a number only in a script does not ground it');
+      assert(!grounded('<div data-phone="716-272-2371" data-tel="7162722371"></div><p>Welcome</p>'), 'a number only in a data attribute does not ground it');
+      assert(!grounded('<noscript><img src="/px.gif"></noscript><script>var n="716-272-2371"</script><p>Welcome</p>'), 'a number in a script next to a noscript block does not ground it');
+      assert(!grounded('<a href=tel:5854662180>Call</a><p>Welcome</p>'), 'a different number in an unquoted tel: link does not ground it');
     }
   } finally {
     console.log = origLog;
     setHostResolver();
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=11');
+  console.log('[[SUITE-END]] sections=12');
   process.exit(process.exitCode ?? 0);
 }
 

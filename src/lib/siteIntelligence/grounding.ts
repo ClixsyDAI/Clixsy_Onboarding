@@ -19,7 +19,8 @@ export function isGroundedText(value: string, corpus: string): boolean {
   return w.every((token) => corpus.includes(token));
 }
 
-const PHONE_SHAPE = /(?<!\d)(?:\+?1[\s.-]*)?\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})(?!\d)/g;
+const PHONE_SEP = '(?:[\\s.\\u2010-\\u2013-]|&ndash;)*';
+const PHONE_SHAPE = new RegExp(`(?<!\\d)(?:\\+?1${PHONE_SEP})?\\(?(\\d{3})\\)?${PHONE_SEP}(\\d{3})${PHONE_SEP}(\\d{4})(?!\\d)`, 'g');
 
 /** The 10-digit phone numbers a page writes, as numbers (separators allowed), including tel: links. Graphics and style data are skipped. */
 export function phoneNumbersIn(text: string): Set<string> {
@@ -32,9 +33,10 @@ export function phoneNumbersIn(text: string): Set<string> {
 
 /** What the page shows of its phone numbers: visible text, tel: link targets and structured-data telephone values. Image, script and style URLs are left out. */
 export function phoneEvidenceText(html: string): string {
-  const tel = [...html.matchAll(/href\s*=\s*["']tel:([^"']+)["']/gi)].map((m) => m[1]);
+  const tel = [...html.matchAll(/href\s*=\s*(?:["'](?:tel|callto):([^"']+)["']|(?:tel|callto):([^\s"'>]+))/gi)].map((m) => m[1] ?? m[2]);
   const structured = [...html.matchAll(/"telephone"\s*:\s*"([^"]+)"/gi)].map((m) => m[1]);
-  return [visibleHtmlText(html), ...tel, ...structured].join('\n');
+  const noscript = [...html.matchAll(/<noscript\b[^>]*>([\s\S]*?)<\/noscript>/gi)].map((m) => visibleHtmlText(m[1]));
+  return [visibleHtmlText(html), ...tel, ...structured, ...noscript].join('\n');
 }
 
 /** A phone is kept only when the page writes that number (digits, separators, or a tel: link). Digits scattered across the page do not count. */
@@ -338,27 +340,59 @@ export function extractStreetAddresses(visibleText: string): string[] {
 }
 
 const officeZip = (a: string) => a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1];
-const officeWords = (a: string) => a.toLowerCase().match(/[a-z0-9]+/g) ?? [];
 
-/** The word before the state in a line ("... Anderson, IN" gives "anderson"). */
-function officeCity(a: string): string | undefined {
-  const m = a.trim().match(/([A-Za-z]+)\.?,?\s+(?:[A-Z]{2})\.?,?\s*(?:\d{5}(?:-\d{4})?)?\s*$/);
-  return m?.[1].toLowerCase();
+const OFFICE_WORD: Record<string, string> = {
+  street: 'st', avenue: 'ave', boulevard: 'blvd', drive: 'dr', road: 'rd', lane: 'ln', court: 'ct', place: 'pl',
+  parkway: 'pkwy', highway: 'hwy', terrace: 'ter', circle: 'cir', trail: 'trl', square: 'sq',
+  north: 'n', south: 's', east: 'e', west: 'w', northeast: 'ne', northwest: 'nw', southeast: 'se', southwest: 'sw',
+};
+const OFFICE_SUFFIX = new Set(['st', 'ave', 'blvd', 'dr', 'rd', 'ln', 'ct', 'pl', 'pkwy', 'hwy', 'ter', 'cir', 'trl', 'sq', 'way', 'loop', 'pike', 'row', 'plz', 'plaza']);
+const OFFICE_UNIT = new Set(['suite', 'ste', 'unit', 'apt', 'floor', 'fl', 'room', 'rm', '#']);
+const officeTokens = (s: string) => (s.toLowerCase().replace(/#/g, ' # ').match(/[a-z0-9#]+/g) ?? []).map((w) => OFFICE_WORD[w] ?? w);
+
+/** Street number and normalised street name ("100 N Main Street, Suite 2" gives "100|n main st"). */
+function officeStreet(a: string): string | undefined {
+  const t = officeTokens(a.split(',')[0]);
+  const unit = t.findIndex((w) => OFFICE_UNIT.has(w));
+  const words = (unit < 0 ? t : t.slice(0, unit)).slice(1);
+  if (!/^\d+[a-z]?$/.test(t[0] ?? '') || words.length === 0) return undefined;
+  let end = words.length;
+  for (let i = words.length - 1; i >= 1; i--) {
+    if (!OFFICE_SUFFIX.has(words[i])) continue;
+    end = i + 1;
+    if ((words[i] === 'rd' || words[i] === 'hwy') && /^\d+[a-z]?$/.test(words[i + 1] ?? '')) end++;
+    break;
+  }
+  return `${t[0]}|${words.slice(0, end).join(' ')}`;
 }
 
-/** Two lines are one office when street number and street name agree and the ZIPs agree, or the one without a ZIP names the other's city. */
+/** The city and state a line names ("... Anderson, IN 46013" gives "anderson|IN"). */
+function officeCity(a: string): string | undefined {
+  const m = a.trim().match(/^(.*?)[,\s]+([A-Z]{2})\.?[,\s]*(?:\d{5}(?:-\d{4})?)?\s*$/);
+  if (!m) return undefined;
+  let city: string;
+  if (m[1].includes(',')) city = m[1].slice(m[1].lastIndexOf(',') + 1);
+  else {
+    const t = officeTokens(m[1]);
+    const street = officeStreet(a)?.split('|')[1].split(' ').length ?? 0;
+    const rest = t.slice(1 + street);
+    const unit = rest.findIndex((w) => OFFICE_UNIT.has(w));
+    city = (unit < 0 ? rest : rest.slice(unit + 2)).join(' ');
+  }
+  const name = (city.toLowerCase().match(/[a-z]+/g) ?? []).join(' ');
+  return name ? `${name}|${m[2]}` : undefined;
+}
+
+/** Two lines are one office when the street number, the whole street name and the ZIP agree, or, when a line has no ZIP, the whole city and the state agree. */
 function sameOffice(a: string, b: string): boolean {
-  const [na, ...wa] = officeWords(a);
-  const [nb, ...wb] = officeWords(b);
-  if (na !== nb || wa[0] !== wb[0]) return false;
+  if (a === b) return true;
+  const sa = officeStreet(a);
+  if (!sa || sa !== officeStreet(b)) return false;
   const za = officeZip(a);
   const zb = officeZip(b);
   if (za && zb) return za === zb;
   const ca = officeCity(a);
-  const cb = officeCity(b);
-  if (!za && ca && wb.includes(ca)) return true;
-  if (!zb && cb && wa.includes(cb)) return true;
-  return false;
+  return !!ca && ca === officeCity(b);
 }
 
 /** The office list with each office once; of two lines for one office, the one with a ZIP is kept, in the first line's place. */

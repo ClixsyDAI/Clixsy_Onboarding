@@ -275,19 +275,20 @@ function cleanCssFontToken(raw: string): string {
     .replace(/\s+/g, ' ');
 }
 
-/**
- * next/font writes a metric-matched fallback face for each web font ("DM Sans Fallback",
- * or `__DM_Sans_Fallback_3b8f2a` once hashed). That is not a font the site chose; the
- * family it stands in for is.
- */
+/** next/font hashes a family into `__DM_Sans_3b8f2a`; this reads the name back ("DM Sans"). */
 export function realFontFamily(name: string): string {
   const real = name
     .replace(/^__/, '')
     .replace(/_[0-9a-f]{6,}$/i, '')
     .replace(/_/g, ' ')
-    .replace(/\s+Fallback$/i, '')
     .trim();
   return real || name;
+}
+
+/** True for a next/font metric-matched fallback face ("DM Sans Fallback") whose real family ("DM Sans") is also in the list. */
+export function isShadowedFallback(name: string, all: readonly string[]): boolean {
+  const base = name.match(/^(.+?)\s+Fallback$/i)?.[1];
+  return !!base && all.some((f) => f.toLowerCase() === base.toLowerCase());
 }
 
 function isUsefulFont(name: string): boolean {
