@@ -175,6 +175,7 @@ export default function Wizard({
   const [exiting, setExiting] = useState(false);
   const outstandingRef = useRef<Set<Promise<boolean>>>(new Set());
   const saveQueueRef = useRef<Record<string, Promise<boolean>>>({});
+  const unseenSaveErrorRef = useRef<string | null>(null);
   const [exitFailed, setExitFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSnapshot, setShowSnapshot] = useState(!!siteIntelligence?.insights);
@@ -820,7 +821,9 @@ export default function Wizard({
       return true;
     } catch (error) {
       if (wasDirty) dirtyStepsRef.current.add(savedKey);
-      if (stillViewing()) setSaveError(error instanceof TypeError ? SAVE_OFFLINE_MESSAGE : error instanceof Error ? error.message : 'Failed to save. Please try again.');
+      const message = error instanceof TypeError ? SAVE_OFFLINE_MESSAGE : error instanceof Error ? error.message : 'Failed to save. Please try again.';
+      if (stillViewing()) setSaveError(message);
+      else unseenSaveErrorRef.current ??= message;
       return false;
     }
   };
@@ -932,6 +935,7 @@ export default function Wizard({
   const handleSaveAndExit = async () => {
     pendingSaveRef.current = false;
     setExitFailed(false);
+    unseenSaveErrorRef.current = null;
     const others = [...outstandingRef.current];
     const unsaved = [...dirtyStepsRef.current].filter(
       (key) => key !== currentStep.key && key !== 'submit' && Object.keys(answers[key] || {}).length > 0,
@@ -946,7 +950,7 @@ export default function Wizard({
     if (results.every(Boolean)) setHasExited(true);
     else {
       setSavedKey(null);
-      setSaveError((prev) => prev ?? SAVE_OFFLINE_MESSAGE);
+      setSaveError((prev) => prev ?? unseenSaveErrorRef.current ?? SAVE_OFFLINE_MESSAGE);
       setExitFailed(true);
     }
   };
