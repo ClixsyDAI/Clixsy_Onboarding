@@ -13,12 +13,17 @@
 // 10. Save and exit waits for another step's save; if that fails: no Saved, one message.
 // 11. Saves of one step land in order: the newest value is what the server ends with.
 // 12. Save and exit shows Saving while it waits on another step's save and does not leave early.
+// 13. A sidebar step jump goes through the same queue: the newest value lands last.
+// 14. So does Next.
+// 15. A save queued behind a failed save of the same step still runs.
+// 16. Saved clears when a new save starts, so a failed Next does not leave it showing.
+// 17. Save and exit shows the server's own message when another step's save fails with one.
 // fetch is stubbed; nothing touches the network.
 
 import { JSDOM } from 'jsdom';
 import { createElement, act } from 'react';
 
-console.log('[[SUITE-CONTRACT]] sections=12');
+console.log('[[SUITE-CONTRACT]] sections=17');
 
 let failed = false;
 function assert(cond: boolean, label: string) {
@@ -265,7 +270,7 @@ async function main() {
     await wait(600);
     await act(async () => { buttonByText('Save and exit')!.click(); });
     await wait(600);
-    assert(!exitScreen() && footer().includes(friendly), 'a step that still cannot be saved keeps the client on the form with the message');
+    assert(!exitScreen() && footer().includes('Failed to save answers'), 'a step that still cannot be saved keeps the client on the form with the server message');
     await act(async () => { root.unmount(); });
 
     console.log('--- 10. Save and exit waits for another step save, and says so when it fails ---');
@@ -280,7 +285,7 @@ async function main() {
     assert(!exitScreen(), 'the exit waits while the other step save is still in flight');
     await wait(2500);
     assert(!exitScreen() && !footer().includes('Saved'), 'the other save failed: no exit screen and no Saved');
-    assert(count(document.body.textContent!, friendly) === 1, 'the message is shown once');
+    assert(count(document.body.textContent!, 'Failed to save answers') === 1, 'the message is shown once');
     await act(async () => { root.unmount(); });
 
     console.log('--- 11. saves of one step land in order ---');
@@ -314,11 +319,71 @@ async function main() {
     await wait(1800);
     assert(exitScreen(), 'it leaves once the other step is saved');
     await act(async () => { root.unmount(); });
+
+    console.log('--- 13. a sidebar jump queues behind the step save ---');
+    root = await open(undefined, undefined, 3);
+    saveRule = (_b, n) => (n === 1 ? { delay: 1500 } : {});
+    await type('success_definition', 'S2a');
+    await wait(1000);
+    await type('success_definition', 'S2b');
+    await act(async () => { (document.querySelector('button[title="Business Overview"]') as HTMLButtonElement).click(); });
+    await wait(3500);
+    assert(!!input('business_name'), 'the jump moved to Business Overview');
+    assert(db.goals_strategy?.success_definition === 'S2b', 'an autosave then a sidebar jump: the server ends with the newest value');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 14. Next queues behind the step save ---');
+    root = await open(undefined, { physical_address: '1 Main St', business_phone: '(555) 010-1010' });
+    saveRule = (_b, n) => (n === 1 ? { delay: 1500 } : {});
+    await type('business_name', 'S2a');
+    await wait(1000);
+    await type('business_name', 'S2b');
+    // Next is disabled while this step saves, so call its handler as a keyboard or assistive tool could.
+    const next = buttonByText('Next')!;
+    const reactProps = (next as unknown as Record<string, { onClick: () => void }>)[Object.keys(next).find((k) => k.startsWith('__reactProps$'))!];
+    await act(async () => { reactProps.onClick(); });
+    await wait(4500);
+    assert(db.business_overview?.business_name === 'S2b', 'an autosave then Next: the server ends with the newest value');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 15. a save behind a failed save still runs ---');
+    root = await open(undefined, undefined, 3);
+    saveRule = (_b, n) => (n === 1 ? { delay: 2500, status: 500 } : {});
+    await type('success_definition', 'S2a');
+    await wait(1000);
+    await type('success_definition', 'S2b');
+    await wait(4800);
+    assert(db.goals_strategy?.success_definition === 'S2b', 'the newer edit is saved although the save before it failed');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 16. Saved clears when a new save starts ---');
+    root = await open(undefined, { physical_address: '1 Main St', business_phone: '(555) 010-1010' });
+    await type('business_name', 'Walk Law Group LLP');
+    await wait(1300);
+    assert(footer().includes('Saved'), 'the autosave succeeded: Saved');
+    saveRule = () => ({ status: 500 });
+    await act(async () => { buttonByText('Next')!.click(); });
+    await wait(600);
+    assert(document.body.textContent!.includes('Failed to save answers'), 'the Next save failed');
+    assert(!footer().includes('Saved'), 'the failed save left no Saved behind');
+    await act(async () => { root.unmount(); });
+
+    console.log('--- 17. Save and exit shows the server message of another step ---');
+    root = await open(undefined, undefined, 3);
+    saveRule = (b) => (b.stepKey === 'goals_strategy' ? { delay: 1500, status: 422, body: JSON.stringify({ error: 'Goals are too long' }) } : {});
+    await type('success_definition', 'More signed cases');
+    await wait(1000);
+    await act(async () => { buttonByText('Back')!.click(); });
+    await wait(500);
+    await act(async () => { buttonByText('Save and exit')!.click(); });
+    await wait(2800);
+    assert(!exitScreen() && footer().includes('Goals are too long') && !footer().includes(friendly), 'the footer shows the server message, not the generic one');
+    await act(async () => { root.unmount(); });
   } finally {
     console.error = origError;
     globalThis.fetch = realFetch;
   }
-  console.log('[[SUITE-END]] sections=12');
+  console.log('[[SUITE-END]] sections=17');
   process.exit(failed ? 1 : 0);
 }
 
