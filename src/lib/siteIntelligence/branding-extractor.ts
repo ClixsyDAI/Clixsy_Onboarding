@@ -285,10 +285,9 @@ export function realFontFamily(name: string): string {
   return real || name;
 }
 
-/** True for a next/font metric-matched fallback face ("DM Sans Fallback") whose real family ("DM Sans") is also in the list. */
-export function isShadowedFallback(name: string, all: readonly string[]): boolean {
-  const base = name.match(/^(.+?)\s+Fallback$/i)?.[1];
-  return !!base && all.some((f) => f.toLowerCase() === base.toLowerCase());
+/** The family a next/font metric-matched fallback face ("DM Sans Fallback") stands in for ("DM Sans"), or undefined for any other name. */
+export function fallbackFaceFamily(name: string): string | undefined {
+  return name.match(/^(.+?)\s+Fallback$/i)?.[1];
 }
 
 function isUsefulFont(name: string): boolean {

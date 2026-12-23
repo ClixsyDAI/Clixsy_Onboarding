@@ -1,7 +1,7 @@
 import type { SiteIntelligenceProvider, ProviderResult } from './types';
 import type { Evidence } from '../schemas';
 import { getFirecrawlKey } from '../config';
-import { extractColorsFromHtml, extractFontsFromHtml, isShadowedFallback, realFontFamily } from '../branding-extractor';
+import { extractColorsFromHtml, extractFontsFromHtml, fallbackFaceFamily, realFontFamily } from '../branding-extractor';
 import { extractPhoneFromHtml } from '../phone-extractor';
 import { fetchFirstPartyStyle, type FirstPartyReport } from '../first-party-style';
 import { sanitiseBrandName, extractJsonLdName, extractSiteNames } from '../brand-name-sanitiser';
@@ -1028,8 +1028,12 @@ cms_platform per the schema.`,
             seenFonts.add(family.toLowerCase());
           }
         }
+        for (let i = 0; i < fonts.length; i++) {
+          const base = fallbackFaceFamily(fonts[i]);
+          if (base && (isDeclaredFont(base, fontSource) || fonts.some((f) => f.toLowerCase() === base.toLowerCase()))) fonts[i] = fontSources[i].family = base;
+        }
         for (let i = fonts.length - 1; i >= 0; i--) {
-          if (fonts.findIndex((f) => f.toLowerCase() === fonts[i].toLowerCase()) !== i || isShadowedFallback(fonts[i], fonts)) { fonts.splice(i, 1); fontSources.splice(i, 1); }
+          if (fonts.findIndex((f) => f.toLowerCase() === fonts[i].toLowerCase()) !== i) { fonts.splice(i, 1); fontSources.splice(i, 1); }
         }
         console.log(
           `[Firecrawl] Deterministic extractor merged: ${detColors.length} colors, ${detFonts.length} fonts. Final: ${colors.length} colors, ${fonts.length} fonts.`
