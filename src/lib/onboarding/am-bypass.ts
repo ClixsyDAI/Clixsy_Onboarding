@@ -32,6 +32,24 @@ import { getCookieSecret } from './pin-cookie';
 
 export const AM_BYPASS_PARAM = 'am';
 export const AM_BYPASS_HEADER = 'x-am-bypass';
+export const AM_ID_PARAM = 'amid';
+export const AM_ID_HEADER = 'x-am-id';
+// The identity recorded for links minted from the onboarding admin, whose
+// login has no per-person identity.
+export const ONBOARDING_ADMIN_AM_ID = 'onboarding-admin';
+
+const AM_ID_MAX_LENGTH = 254;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** An AM identity is a staff email or the onboarding-admin marker. */
+export function isValidAmId(amId: unknown): amId is string {
+  return (
+    typeof amId === 'string' &&
+    amId.length > 0 &&
+    amId.length <= AM_ID_MAX_LENGTH &&
+    (amId === ONBOARDING_ADMIN_AM_ID || EMAIL_PATTERN.test(amId))
+  );
+}
 
 function hmac(input: string): string {
   return crypto
@@ -40,18 +58,27 @@ function hmac(input: string): string {
     .digest('base64url');
 }
 
-/** Signature for an AM bypass link/header for the given session. */
-export function signAmBypass(sessionId: string): string {
-  return hmac(`am-bypass.${sessionId}`);
+/**
+ * Signature for an AM bypass link/header for the given session. With an
+ * amId the signature also covers it, so the identity cannot be swapped
+ * without invalidating the link; without one it is the original
+ * session-only signature (links sent before identities existed).
+ */
+export function signAmBypass(sessionId: string, amId?: string | null): string {
+  return amId ? hmac(`am-bypass.${sessionId}.${amId}`) : hmac(`am-bypass.${sessionId}`);
 }
 
-/** Timing-safe verification of a provided bypass signature. */
+/**
+ * Timing-safe verification of a provided bypass signature. When an amId
+ * is given the signature must cover it.
+ */
 export function verifyAmBypass(
   sessionId: string,
   provided: string | null | undefined,
+  amId?: string | null,
 ): boolean {
   if (!provided || !sessionId) return false;
-  const expected = signAmBypass(sessionId);
+  const expected = signAmBypass(sessionId, amId);
   // Compare BYTE lengths, not string lengths: a base64url signature is
   // pure ASCII, but a crafted `provided` with the same character count
   // yet a multi-byte char would pass a `.length` check and then make
@@ -71,15 +98,36 @@ export function verifyAmBypass(
  * was a per-route footgun. Server-only (reads NextRequest).
  */
 export function isAmBypassRequest(sessionId: string, request: NextRequest): boolean {
+  return resolveAmBypass(sessionId, request).valid;
+}
+
+export type AmBypassResolution = { valid: boolean; amId: string | null };
+
+/**
+ * Like isAmBypassRequest, and also returns the AM identity. amId is set
+ * only when the signature verified over the session AND that identity; a
+ * request that names an identity its signature does not cover is not valid
+ * at all, exactly like a bad signature. A link with no identity (the
+ * original form) is valid with amId null.
+ */
+export function resolveAmBypass(sessionId: string, request: NextRequest): AmBypassResolution {
   try {
     // Optional chaining + try/catch so a partial request (test harness
     // mocks without .headers, or a relative request.url) can never throw
     // — an unreadable signal just means "no bypass", never a 500.
-    const header = request.headers?.get?.(AM_BYPASS_HEADER) ?? null;
-    if (verifyAmBypass(sessionId, header)) return true;
-    const param = new URL(request.url).searchParams.get(AM_BYPASS_PARAM);
-    return verifyAmBypass(sessionId, param);
+    const check = (sig: string | null, rawId: string | null): AmBypassResolution => {
+      if (!rawId) return { valid: verifyAmBypass(sessionId, sig), amId: null };
+      if (!isValidAmId(rawId) || !verifyAmBypass(sessionId, sig, rawId)) return { valid: false, amId: null };
+      return { valid: true, amId: rawId };
+    };
+    const fromHeader = check(
+      request.headers?.get?.(AM_BYPASS_HEADER) ?? null,
+      request.headers?.get?.(AM_ID_HEADER) ?? null,
+    );
+    if (fromHeader.valid) return fromHeader;
+    const params = new URL(request.url).searchParams;
+    return check(params.get(AM_BYPASS_PARAM), params.get(AM_ID_PARAM));
   } catch {
-    return false;
+    return { valid: false, amId: null };
   }
 }

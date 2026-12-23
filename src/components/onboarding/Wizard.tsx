@@ -93,6 +93,8 @@ interface WizardProps {
   isAmBypass?: boolean;
   /** The raw bypass signature from the URL, sent as the x-am-bypass header. */
   amToken?: string | null;
+  /** The AM identity from the URL's amid param, sent as the x-am-id header. */
+  amId?: string | null;
   /**
    * Auto-prefill resume: a site-intelligence scan linked to this session
    * that was still in-flight (queued/running) or had failed at load time.
@@ -133,6 +135,7 @@ export default function Wizard({
   siteIntelligence: initialSiteIntelligence = null,
   isAmBypass = false,
   amToken = null,
+  amId = null,
   pendingSiteIntelligence = null,
   editMode = false,
   pendingConfirm,
@@ -383,7 +386,7 @@ export default function Wizard({
             'Content-Type': 'application/json',
             // Sprint 2 / #4: bypass signature so the AM's poll isn't
             // PIN-gated (server re-verifies).
-            ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+            ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
           },
           // Pass recordId on every tick so the endpoint reads the
           // analysis we triggered, not whatever's currently linked
@@ -420,7 +423,7 @@ export default function Wizard({
       }
     };
     tick();
-  }, [token, isAmBypass, amToken]);
+  }, [token, isAmBypass, amToken, amId]);
 
   const triggerAnalyze = useCallback(async () => {
     const url = ((answers['primary_contact']?.website_url as string | undefined) ?? '').trim();
@@ -442,7 +445,7 @@ export default function Wizard({
           'Content-Type': 'application/json',
           // Sprint 2 / #4: bypass signature so an AM can run the scan
           // that pre-fills the form (server re-verifies; audit suppressed).
-          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
         },
         body: JSON.stringify({ token, websiteUrl: url }),
       });
@@ -471,7 +474,7 @@ export default function Wizard({
       setAnalyzeState('failed');
       setAnalyzeError(ANALYZE_CONNECTION_MESSAGE);
     }
-  }, [answers, token, pollAnalyzeStatus, isAmBypass, amToken]);
+  }, [answers, token, pollAnalyzeStatus, isAmBypass, amToken, amId]);
 
   const skipAnalyze = useCallback(() => {
     if (analyzePollTimerRef.current) {
@@ -783,7 +786,7 @@ export default function Wizard({
         headers: {
           'Content-Type': 'application/json',
           // Sprint 2 / #4: bypass signature, server-verified per request.
-          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
         },
         body: JSON.stringify({
           token,
@@ -993,7 +996,7 @@ export default function Wizard({
         headers: {
           'Content-Type': 'application/json',
           // Sprint 2 / #4: bypass signature, server-verified per request.
-          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken } : {}),
+          ...(isAmBypass && amToken ? { 'x-am-bypass': amToken, ...(amId ? { 'x-am-id': amId } : {}) } : {}),
         },
         body: JSON.stringify({ token }),
       });
@@ -1179,7 +1182,7 @@ export default function Wizard({
   if (isSubmitted) {
     const companyName = businessName || clientName || '';
     const amName = accountManager?.trim() || '';
-    return <ThankYou companyName={companyName} accountManagerName={amName} token={token} isAmBypass={isAmBypass} amToken={amToken} flowVersion={flowVersion} changesReceived={changesReceived} />;
+    return <ThankYou companyName={companyName} accountManagerName={amName} token={token} isAmBypass={isAmBypass} amToken={amToken} amId={amId} flowVersion={flowVersion} changesReceived={changesReceived} />;
   }
 
   if (hasExited) {
@@ -1478,7 +1481,7 @@ export default function Wizard({
                 account manager only when you press <span className="font-semibold">Submit changes</span> on the last step.
               </p>
               <a
-                href={`/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}` : ''}`}
+                href={`/onboarding/${encodeURIComponent(token)}${amToken ? `?am=${encodeURIComponent(amToken)}${amId ? `&amid=${encodeURIComponent(amId)}` : ''}` : ''}`}
                 className="shrink-0 text-sm font-semibold text-[var(--text)] underline"
               >
                 Leave without submitting

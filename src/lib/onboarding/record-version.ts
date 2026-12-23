@@ -7,8 +7,9 @@ export const VERSION_ACTOR = {
   am: { actorType: 'am', actor: 'am-link' },
 } as const;
 
-export function versionActor(isAmBypass: boolean) {
-  return isAmBypass ? VERSION_ACTOR.am : VERSION_ACTOR.client;
+export function versionActor(isAmBypass: boolean, amId?: string | null) {
+  if (!isAmBypass) return VERSION_ACTOR.client;
+  return amId ? { actorType: VERSION_ACTOR.am.actorType, actor: `${VERSION_ACTOR.am.actor}:${amId}` } : VERSION_ACTOR.am;
 }
 
 /**
@@ -24,11 +25,12 @@ export async function recordOnboardingVersion(args: {
   session: { id: string; client_id: string };
   kind: VersionKind;
   isAmBypass: boolean;
+  amId?: string | null;
   route: string;
   note?: string;
 }): Promise<number | null> {
-  const { session, kind, isAmBypass, route, note } = args;
-  const { actorType, actor } = versionActor(isAmBypass);
+  const { session, kind, isAmBypass, amId, route, note } = args;
+  const { actorType, actor } = versionActor(isAmBypass, amId);
   let message: string;
   try {
     const { data, error } = await createServiceRoleClient().rpc('record_onboarding_version', {

@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { adminUnlockUpdate } from "./pin";
 import { rotatePin } from "./rotate-pin";
-import { signAmBypass } from "./am-bypass";
+import { signAmBypass, ONBOARDING_ADMIN_AM_ID } from "./am-bypass";
 import { DATABASE_UNAVAILABLE_MESSAGE, isNoRowError } from "@/lib/supabase/db-failure";
 
 /**
@@ -126,7 +126,7 @@ export async function unlockSessionAction(
 }
 
 export type AmBypassLinkResult =
-  | { ok: true; token: string; sig: string }
+  | { ok: true; token: string; sig: string; amId: string }
   | { ok: false; error: string };
 
 /**
@@ -155,5 +155,10 @@ export async function getAmBypassLinkAction(
     return { ok: false, error: "Session not found" };
   }
 
-  return { ok: true, token: session.token, sig: signAmBypass(session.id) };
+  return {
+    ok: true,
+    token: session.token,
+    sig: signAmBypass(session.id, ONBOARDING_ADMIN_AM_ID),
+    amId: ONBOARDING_ADMIN_AM_ID,
+  };
 }
