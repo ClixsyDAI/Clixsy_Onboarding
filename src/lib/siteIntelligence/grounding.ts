@@ -19,7 +19,7 @@ export function isGroundedText(value: string, corpus: string): boolean {
   return w.every((token) => corpus.includes(token));
 }
 
-const PHONE_SEP = '(?:[\\s.\\u2010-\\u2013-]|&ndash;)*';
+const PHONE_SEP = '(?:[\\s.\\u00b7\\u2010-\\u2014\\u2212-]|&(?:ndash|mdash|thinsp|middot|minus);)*';
 const PHONE_SHAPE = new RegExp(`(?<!\\d)(?:\\+?1${PHONE_SEP})?\\(?(\\d{3})\\)?${PHONE_SEP}(\\d{3})${PHONE_SEP}(\\d{4})(?!\\d)`, 'g');
 
 /** The 10-digit phone numbers a page writes, as numbers (separators allowed), including tel: links. Graphics and style data are skipped. */
@@ -33,9 +33,10 @@ export function phoneNumbersIn(text: string): Set<string> {
 
 /** What the page shows of its phone numbers: visible text, tel: link targets and structured-data telephone values. Image, script and style URLs are left out. */
 export function phoneEvidenceText(html: string): string {
-  const tel = [...html.matchAll(/href\s*=\s*(?:["'](?:tel|callto):([^"']+)["']|(?:tel|callto):([^\s"'>]+))/gi)].map((m) => m[1] ?? m[2]);
+  const markup = html.replace(/<!--[\s\S]*?-->/g, ' ').replace(/<(script|style|template)\b[\s\S]*?<\/\1>/gi, ' ');
+  const tel = [...markup.matchAll(/(?<![\w.-])href\s*=\s*(?:["'](?:tel|callto):([^"']+)["']|(?:tel|callto):([^\s"'>]+))/gi)].map((m) => m[1] ?? m[2]);
   const structured = [...html.matchAll(/"telephone"\s*:\s*"([^"]+)"/gi)].map((m) => m[1]);
-  const noscript = [...html.matchAll(/<noscript\b[^>]*>([\s\S]*?)<\/noscript>/gi)].map((m) => visibleHtmlText(m[1]));
+  const noscript = [...markup.matchAll(/<noscript\b[^>]*>([\s\S]*?)<\/noscript>/gi)].map((m) => visibleHtmlText(m[1]));
   return [visibleHtmlText(html), ...tel, ...structured, ...noscript].join('\n');
 }
 
@@ -343,51 +344,70 @@ const officeZip = (a: string) => a.match(/(\d{5})(?:-\d{4})?\s*$/)?.[1];
 
 const OFFICE_WORD: Record<string, string> = {
   street: 'st', avenue: 'ave', boulevard: 'blvd', drive: 'dr', road: 'rd', lane: 'ln', court: 'ct', place: 'pl',
-  parkway: 'pkwy', highway: 'hwy', terrace: 'ter', circle: 'cir', trail: 'trl', square: 'sq',
+  parkway: 'pkwy', highway: 'hwy', terrace: 'ter', circle: 'cir', trail: 'trl', square: 'sq', wy: 'way', expressway: 'expy',
   north: 'n', south: 's', east: 'e', west: 'w', northeast: 'ne', northwest: 'nw', southeast: 'se', southwest: 'sw',
+  extension: 'ext', mt: 'mount',
+  '1st': 'first', '2nd': 'second', '3rd': 'third', '4th': 'fourth', '5th': 'fifth', '6th': 'sixth', '7th': 'seventh', '8th': 'eighth', '9th': 'ninth', '10th': 'tenth',
 };
-const OFFICE_SUFFIX = new Set(['st', 'ave', 'blvd', 'dr', 'rd', 'ln', 'ct', 'pl', 'pkwy', 'hwy', 'ter', 'cir', 'trl', 'sq', 'way', 'loop', 'pike', 'row', 'plz', 'plaza']);
+const OFFICE_SUFFIX = new Set(['st', 'ave', 'blvd', 'dr', 'rd', 'ln', 'ct', 'pl', 'pkwy', 'hwy', 'ter', 'cir', 'trl', 'sq', 'way', 'expy', 'loop', 'pike', 'row', 'plz', 'plaza']);
+const OFFICE_POST = new Set(['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw', 'ext']);
 const OFFICE_UNIT = new Set(['suite', 'ste', 'unit', 'apt', 'floor', 'fl', 'room', 'rm', '#']);
-const officeTokens = (s: string) => (s.toLowerCase().replace(/#/g, ' # ').match(/[a-z0-9#]+/g) ?? []).map((w) => OFFICE_WORD[w] ?? w);
+const OFFICE_NUMBER = /^\d+[a-z]?$/;
+const officeTokens = (s: string) => {
+  const t = (s.toLowerCase().replace(/#/g, ' # ').match(/[a-z0-9#]+/g) ?? []).map((w) => OFFICE_WORD[w] ?? w);
+  return t.filter((w, i) => !(w === 'hwy' && t[i - 1] === 'us'));
+};
 
-/** Street number and normalised street name ("100 N Main Street, Suite 2" gives "100|n main st"). */
-function officeStreet(a: string): string | undefined {
+interface OfficeStreet { num: string; core: string; suffix: string; post: string; used: number }
+
+/** The street number, street name, street-type suffix and trailing directional or "Ext" of a line ("100 N Main Street S, Suite 2" gives 100 / "n main" / "st" / "s"). */
+function officeStreet(a: string): OfficeStreet | undefined {
   const t = officeTokens(a.split(',')[0]);
   const unit = t.findIndex((w) => OFFICE_UNIT.has(w));
-  const words = (unit < 0 ? t : t.slice(0, unit)).slice(1);
-  if (!/^\d+[a-z]?$/.test(t[0] ?? '') || words.length === 0) return undefined;
-  let end = words.length;
+  const head = unit < 0 ? t : t.slice(0, unit);
+  const words = head.slice(1);
+  if (!OFFICE_NUMBER.test(head[0] ?? '') || words.length === 0) return undefined;
+  let at = -1;
   for (let i = words.length - 1; i >= 1; i--) {
     if (!OFFICE_SUFFIX.has(words[i])) continue;
-    end = i + 1;
-    if ((words[i] === 'rd' || words[i] === 'hwy') && /^\d+[a-z]?$/.test(words[i + 1] ?? '')) end++;
+    if (words[i] === 'st' && words.slice(0, i).every((w) => OFFICE_POST.has(w))) continue;
+    at = i;
     break;
   }
-  return `${t[0]}|${words.slice(0, end).join(' ')}`;
+  if (at < 0) return { num: head[0], core: words.join(' '), suffix: '', post: '', used: head.length };
+  const core = words.slice(0, at);
+  let j = at + 1;
+  if ((words[at] === 'rd' || words[at] === 'hwy') && OFFICE_NUMBER.test(words[j] ?? '')) core.push(words[j++]);
+  const post: string[] = [];
+  while (j < words.length && OFFICE_POST.has(words[j])) post.push(words[j++]);
+  return { num: head[0], core: core.join(' '), suffix: words[at], post: post.join(' '), used: 1 + j };
 }
 
 /** The city and state a line names ("... Anderson, IN 46013" gives "anderson|IN"). */
 function officeCity(a: string): string | undefined {
   const m = a.trim().match(/^(.*?)[,\s]+([A-Z]{2})\.?[,\s]*(?:\d{5}(?:-\d{4})?)?\s*$/);
   if (!m) return undefined;
-  let city: string;
-  if (m[1].includes(',')) city = m[1].slice(m[1].lastIndexOf(',') + 1);
+  let city: string[];
+  if (m[1].includes(',')) city = officeTokens(m[1].slice(m[1].lastIndexOf(',') + 1));
   else {
-    const t = officeTokens(m[1]);
-    const street = officeStreet(a)?.split('|')[1].split(' ').length ?? 0;
-    const rest = t.slice(1 + street);
+    const rest = officeTokens(m[1]).slice(officeStreet(a)?.used ?? 1);
     const unit = rest.findIndex((w) => OFFICE_UNIT.has(w));
-    city = (unit < 0 ? rest : rest.slice(unit + 2)).join(' ');
+    city = unit < 0 ? rest : rest.slice(unit + 2);
   }
-  const name = (city.toLowerCase().match(/[a-z]+/g) ?? []).join(' ');
+  const name = city.filter((w) => /^[a-z]+$/.test(w)).join(' ');
   return name ? `${name}|${m[2]}` : undefined;
 }
 
-/** Two lines are one office when the street number, the whole street name and the ZIP agree, or, when a line has no ZIP, the whole city and the state agree. */
+/**
+ * Two lines are one office when the street number, the street name, the street-type suffix (or its absence on one line) and any trailing directional agree,
+ * and the ZIP agrees or, when a line has no ZIP, the whole city and the state agree.
+ */
 function sameOffice(a: string, b: string): boolean {
   if (a === b) return true;
   const sa = officeStreet(a);
-  if (!sa || sa !== officeStreet(b)) return false;
+  const sb = officeStreet(b);
+  if (!sa || !sb || sa.num !== sb.num || sa.core !== sb.core || sa.post !== sb.post) return false;
+  if (sa.suffix && sb.suffix && sa.suffix !== sb.suffix) return false;
   const za = officeZip(a);
   const zb = officeZip(b);
   if (za && zb) return za === zb;
